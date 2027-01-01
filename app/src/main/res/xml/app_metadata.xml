@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AppFunctionAppMetadata xmlns:appfn="http://schemas.android.com/apk/androidx.appfunctions"
+    appfn:displayDescription="@string/app_functions_display_description"
+    appfn:instructions="Exposes local Pixel 11 Gemini Nano 4 inference (askLocalAiCore), semantic Soul memory note persistence (saveMemoryNote), and agent skill catalog lookup (listAgentSkills) via Android 17 AppFunctions." />

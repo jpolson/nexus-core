@@ -1,0 +1,38 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer chamfered HUD brackets -->
+    <path
+        android:strokeColor="#00F0FF"
+        android:strokeWidth="1.8"
+        android:fillColor="#00000000"
+        android:pathData="M30,38 L30,32 L36,26 L44,26 M78,70 L78,76 L72,82 L64,82" />
+    <path
+        android:strokeColor="#4400F0FF"
+        android:strokeWidth="1.2"
+        android:fillColor="#00000000"
+        android:pathData="M64,26 L78,26 L78,40 M44,82 L30,82 L30,68" />
+    <!-- Outer orbital ring -->
+    <path
+        android:strokeColor="#8800F0FF"
+        android:strokeWidth="1.6"
+        android:fillColor="#00000000"
+        android:pathData="M54,34 A20,20 0 1,1 53.99,34 Z" />
+    <!-- Inner diamond NPU core -->
+    <path
+        android:strokeColor="#00F0FF"
+        android:strokeWidth="2.0"
+        android:fillColor="#2200F0FF"
+        android:pathData="M54,42 L66,54 L54,66 L42,54 Z" />
+    <!-- Center singularity dot -->
+    <path
+        android:fillColor="#E6F7FF"
+        android:pathData="M54,51 A3,3 0 1,1 53.99,51 Z" />
+    <!-- Crosshair ticks -->
+    <path
+        android:strokeColor="#00F0FF"
+        android:strokeWidth="1.4"
+        android:pathData="M54,28 L54,33 M54,75 L54,80 M28,54 L33,54 M75,54 L80,54" />
+</vector>

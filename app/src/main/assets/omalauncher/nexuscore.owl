@@ -1,0 +1,61 @@
+{
+  "schema": "omalauncher.owl/v1",
+  "id": "dev.jpolson.nexuscore.hud",
+  "title": "NEXUS // CORE",
+  "refreshIntervalSec": 15,
+  "theme": {
+    "background": "#030508",
+    "surface": "#0A0F15",
+    "border": "#1C2833",
+    "accentLocal": "#00F0FF",
+    "accentCloud": "#FFB800",
+    "textPrimary": "#E6F7FF",
+    "textSecondary": "#8FA3B3"
+  },
+  "header": {
+    "label": "NEXUS // CORE",
+    "badge": "PIXEL 11 NPU",
+    "statusEndpoint": "http://127.0.0.1:8765/status"
+  },
+  "telemetry": [
+    {
+      "key": "npu_status",
+      "label": "AI CORE",
+      "valuePath": "$.aiCoreStatus",
+      "fallback": "NANO-4 READY"
+    },
+    {
+      "key": "route_lock",
+      "label": "LOCAL LOCK",
+      "valuePath": "$.localLock",
+      "fallback": "SMART ESCALATE"
+    },
+    {
+      "key": "mesh_layers",
+      "label": "MCP MESH",
+      "valuePath": "$.activeTools",
+      "fallback": "L1-L5 ARMED"
+    }
+  ],
+  "actions": [
+    {
+      "id": "launch_cockpit",
+      "label": "CMD DECK",
+      "type": "android_launch",
+      "package": "dev.jpolson.nexuscore"
+    },
+    {
+      "id": "launch_voice",
+      "label": "VOICE",
+      "type": "android_intent",
+      "action": "android.intent.action.VOICE_ASSIST",
+      "package": "dev.jpolson.nexuscore"
+    },
+    {
+      "id": "arch_triage",
+      "label": "ARCH PING",
+      "type": "shell",
+      "command": "curl -sS http://127.0.0.1:8766/health || echo 'DAEMON OFFLINE'"
+    }
+  ]
+}

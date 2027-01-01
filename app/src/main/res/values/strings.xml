@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">NEXUS // CORE</string>
+    <string name="accessibility_service_description">NEXUS // CORE Tactical Screen Telemetry &amp; Autonomous UI Actuator for local Pixel 11 AI Core workflows. Self-click protected and gated by operator firewall policies.</string>
+    <string name="app_functions_display_description">Execute local Pixel 11 AI Core prompts, query constellation memory, and invoke registered skills.</string>
+    <string name="qs_tile_label">NEXUS // CORE</string>
+    <string name="process_text_action">NEXUS // EXECUTE</string>
+</resources>
