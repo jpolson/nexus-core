@@ -64,6 +64,7 @@ import dev.jpolson.nexuscore.ui.state.ToolPayloadPreviewUi
 import dev.jpolson.nexuscore.ui.state.ToolTestResultUi
 import dev.jpolson.nexuscore.ui.state.VaultSettingsUi
 import dev.jpolson.nexuscore.ui.state.VoiceEngineMode
+import dev.jpolson.nexuscore.voice.VoicePttPolicy
 import dev.jpolson.nexuscore.voice.VoiceSessionState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -450,6 +451,26 @@ class NexusRootViewModel(
         }
 
         viewModelScope.launch {
+            container.localVoiceEngine.partialTranscript.collect { partial ->
+                _uiState.update { it.copy(partialTranscript = partial) }
+            }
+        }
+
+        viewModelScope.launch {
+            VoiceSessionService.lastServiceError.collect { err ->
+                if (!err.isNullOrBlank()) {
+                    _uiState.update {
+                        it.copy(
+                            micActive = false,
+                            runPhase = AgentRunPhase.ERROR,
+                            statusBannerText = err
+                        )
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
             container.geminiLiveEngine.captions.collect { rows ->
                 val mapped = rows.map { r ->
                     DuplexCaptionItem(
@@ -467,15 +488,56 @@ class NexusRootViewModel(
         viewModelScope.launch {
             container.localVoiceEngine.sessionState.collect { st ->
                 _uiState.update { cur ->
+                    if (cur.voiceEngineMode == VoiceEngineMode.GEMINI_LIVE_DUPLEX &&
+                        container.geminiLiveEngine.sessionState.value != VoiceSessionState.IDLE
+                    ) {
+                        return@update cur
+                    }
                     val phase = when (st) {
                         VoiceSessionState.LISTENING -> AgentRunPhase.LISTENING
                         VoiceSessionState.SPEAKING -> AgentRunPhase.SPEAKING
                         VoiceSessionState.THINKING -> AgentRunPhase.THINKING
+                        VoiceSessionState.ERROR -> AgentRunPhase.ERROR
                         else -> if (cur.runPhase in listOf(AgentRunPhase.LISTENING, AgentRunPhase.SPEAKING)) AgentRunPhase.IDLE else cur.runPhase
                     }
                     cur.copy(
                         micActive = st == VoiceSessionState.LISTENING,
-                        runPhase = phase
+                        runPhase = phase,
+                        statusBannerText = container.localVoiceEngine.lastError.value
+                            ?.takeIf { st == VoiceSessionState.ERROR }
+                            ?: cur.statusBannerText
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            container.geminiLiveEngine.sessionState.collect { st ->
+                _uiState.update { cur ->
+                    val liveActive = st == VoiceSessionState.LIVE_DUPLEX ||
+                        st == VoiceSessionState.LIVE_STANDARD ||
+                        st == VoiceSessionState.LISTENING ||
+                        st == VoiceSessionState.SPEAKING
+                    val phase = when (st) {
+                        VoiceSessionState.LIVE_DUPLEX, VoiceSessionState.LIVE_STANDARD, VoiceSessionState.LISTENING ->
+                            AgentRunPhase.LISTENING
+                        VoiceSessionState.SPEAKING -> AgentRunPhase.SPEAKING
+                        VoiceSessionState.THINKING -> AgentRunPhase.THINKING
+                        VoiceSessionState.ERROR -> AgentRunPhase.ERROR
+                        VoiceSessionState.PAUSED_AUDIO_FOCUS -> AgentRunPhase.IDLE
+                        else -> if (cur.runPhase == AgentRunPhase.LISTENING &&
+                            cur.voiceEngineMode == VoiceEngineMode.GEMINI_LIVE_DUPLEX
+                        ) AgentRunPhase.IDLE else cur.runPhase
+                    }
+                    val liveError = container.geminiLiveEngine.lastError.value
+                    cur.copy(
+                        micActive = liveActive || cur.micActive && cur.voiceEngineMode != VoiceEngineMode.GEMINI_LIVE_DUPLEX,
+                        runPhase = if (cur.voiceEngineMode == VoiceEngineMode.GEMINI_LIVE_DUPLEX || liveActive) phase else cur.runPhase,
+                        statusBannerText = if (st == VoiceSessionState.ERROR && !liveError.isNullOrBlank()) {
+                            liveError
+                        } else {
+                            cur.statusBannerText
+                        }
                     )
                 }
             }
@@ -543,6 +605,8 @@ class NexusRootViewModel(
             it.copy(
                 runPhase = AgentRunPhase.IDLE,
                 streamingBlockId = null,
+                streamingModelText = "",
+                streamingThoughtText = "",
                 statusBannerText = "RUN ABORTED BY OPERATOR"
             )
         }
@@ -594,8 +658,10 @@ class NexusRootViewModel(
         if (_uiState.value.voiceEngineMode == VoiceEngineMode.GEMINI_LIVE_DUPLEX &&
             container.geminiLiveEngine.sessionState.value != VoiceSessionState.IDLE
         ) {
-            container.geminiLiveEngine.sendTextTurn(clean, immediate = true)
-            return
+            val sent = container.geminiLiveEngine.sendTextTurn(clean, immediate = true)
+            if (sent) return
+            // gemini-live-duplex-1 rejects discrete text turns; fall through so typed
+            // commands still reach the orchestrator instead of being dropped.
         }
 
         val selected = _uiState.value.selectedModelOption
@@ -610,6 +676,7 @@ class NexusRootViewModel(
             it.copy(
                 runPhase = AgentRunPhase.THINKING,
                 streamingBlockId = streamId,
+                streamingModelText = "",
                 streamingThoughtText = "",
                 streamingThoughtDurationMs = 0L,
                 streamingThoughtTokens = 0,
@@ -662,7 +729,11 @@ class NexusRootViewModel(
                     }
                     is AgentStreamEvent.TextDelta -> {
                         _uiState.update { cur ->
-                            cur.copy(activeVenue = ev.venue, runPhase = AgentRunPhase.THINKING)
+                            cur.copy(
+                                activeVenue = ev.venue,
+                                runPhase = AgentRunPhase.THINKING,
+                                streamingModelText = cur.streamingModelText + ev.delta
+                            )
                         }
                     }
                     is AgentStreamEvent.ToolCallProposed -> {
@@ -699,6 +770,10 @@ class NexusRootViewModel(
                             cur.copy(
                                 runPhase = AgentRunPhase.IDLE,
                                 streamingBlockId = null,
+                                streamingModelText = "",
+                                streamingThoughtText = "",
+                                streamingThoughtDurationMs = 0L,
+                                streamingThoughtTokens = 0,
                                 liveTps = tps ?: cur.liveTps,
                                 latencySparklineMs = nextSpark,
                                 statusBannerText = "READY // ${ev.totalLatencyMs}ms · ${ev.totalTokens} TOK"
@@ -710,6 +785,8 @@ class NexusRootViewModel(
                             it.copy(
                                 runPhase = AgentRunPhase.ERROR,
                                 streamingBlockId = null,
+                                streamingModelText = "",
+                                streamingThoughtText = "",
                                 statusBannerText = ev.message
                             )
                         }
@@ -768,18 +845,42 @@ class NexusRootViewModel(
             } else {
                 VoiceSessionService.MODE_LOCAL_COMMAND
             }
-            VoiceSessionService.startFromVisibleUi(
+            val started = VoiceSessionService.startFromVisibleUi(
                 context = container.appContext,
                 mode = mode,
                 enableCamera = _uiState.value.cameraVisionEnabled,
                 enableScreenVision = _uiState.value.screenVisionEnabled
             )
-            _uiState.update { it.copy(micActive = true) }
-        } else if (!_uiState.value.handsFreeMicLatched) {
-            if (_uiState.value.voiceEngineMode == VoiceEngineMode.LOCAL_OFFLINE) {
-                container.localVoiceEngine.stopListening()
+            if (!started) {
+                _uiState.update {
+                    it.copy(
+                        micActive = false,
+                        runPhase = AgentRunPhase.ERROR,
+                        statusBannerText = VoiceSessionService.lastServiceError.value
+                            ?: "VOICE_FGS_START_FAILED"
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(micActive = true) }
             }
-            _uiState.update { it.copy(micActive = false) }
+        } else {
+            when (
+                VoicePttPolicy.onRelease(
+                    localOffline = _uiState.value.voiceEngineMode == VoiceEngineMode.LOCAL_OFFLINE,
+                    handsFreeLatched = _uiState.value.handsFreeMicLatched
+                )
+            ) {
+                VoicePttPolicy.ReleaseAction.KEEP_LATCHED -> Unit
+                VoicePttPolicy.ReleaseAction.FINISH_LOCAL_RECOGNITION -> {
+                    container.localVoiceEngine.finishListening()
+                    _uiState.update { it.copy(micActive = false) }
+                }
+                VoicePttPolicy.ReleaseAction.STOP_LIVE_SESSION -> {
+                    viewModelScope.launch { container.geminiLiveEngine.stopSession() }
+                    VoiceSessionService.stop(container.appContext)
+                    _uiState.update { it.copy(micActive = false) }
+                }
+            }
         }
     }
 

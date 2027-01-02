@@ -137,7 +137,14 @@ class VoiceSessionService : LifecycleService() {
         }
         lifecycleScope.launch {
             runCatching { liveEngine?.stopSession() }
-            runCatching { localEngine?.shutdown() }
+            runCatching { localEngine?.stopWakeWordLoop() }
+            runCatching { localEngine?.stopListening() }
+            runCatching { localEngine?.stopSpeakingNow() }
+            // Shared singleton engines outlive this FGS. Shutting them down here
+            // destroyed TTS for the rest of the process and made later voice turns silent.
+            if (localEngine !== registeredLocalEngine) {
+                runCatching { localEngine?.shutdown() }
+            }
             runCatching { audioHub?.stopCapture() }
         }
         super.onDestroy()

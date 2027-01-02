@@ -651,6 +651,7 @@ class CognitiveOrchestrator(
         enforceLocalLock(config.routingPolicy, venue, multiProvider)
 
         var completed: EngineTurnResult? = null
+        val streamedToolCalls = mutableListOf<ParsedToolCall>()
         val flow = when (venue) {
             ComputeVenue.LOCAL_AICORE_NPU -> nanoEngine.generateTurnStream(
                 sessionId = config.sessionId,
@@ -690,15 +691,16 @@ class CognitiveOrchestrator(
                 is EngineTurnEvent.ThoughtDelta -> onThought(ev.delta)
                 is EngineTurnEvent.TextDelta -> onText(ev.delta)
                 is EngineTurnEvent.MediaGenerated -> Unit
-                is EngineTurnEvent.ToolCallEmitted -> Unit
+                is EngineTurnEvent.ToolCallEmitted -> streamedToolCalls += ev.call
                 is EngineTurnEvent.Completed -> completed = ev.result
             }
         }
-        return completed ?: throw InferenceException(
+        val result = completed ?: throw InferenceException(
             code = InferenceException.CODE_CLOUD_HTTP_ERROR,
             message = "Model stream ended without completion event",
             recoverable = true
         )
+        return StreamedToolCallFallback.resolve(result, streamedToolCalls)
     }
 
     private suspend fun executeToolWithFirewall(

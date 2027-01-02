@@ -12,6 +12,7 @@ import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import dev.jpolson.nexuscore.voice.PlatformSpeechRecognizerFactory
 import java.util.concurrent.Executor
 
 /**
@@ -32,10 +33,10 @@ class NexusRecognitionService : RecognitionService() {
         if (callback == null) return
         mainHandler.post {
             runCatching { delegateRecognizer?.destroy() }
-            val recognizer = if (SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-            } else {
-                SpeechRecognizer.createSpeechRecognizer(this)
+            val recognizer = PlatformSpeechRecognizerFactory.createExternalDelegate(this)
+            if (recognizer == null) {
+                runCatching { callback.error(SpeechRecognizer.ERROR_CLIENT) }
+                return@post
             }
             delegateRecognizer = recognizer
 

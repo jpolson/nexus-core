@@ -67,10 +67,13 @@ class GeminiCloudEngine(
     }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val activeCalls = CopyOnWriteArraySet<Call>()
+    private val activeEventSources = CopyOnWriteArraySet<okhttp3.sse.EventSource>()
 
     fun cancelAllActiveCalls() {
         activeCalls.forEach { runCatching { it.cancel() } }
         activeCalls.clear()
+        activeEventSources.forEach { runCatching { it.cancel() } }
+        activeEventSources.clear()
     }
 
     /**
@@ -115,256 +118,86 @@ class GeminiCloudEngine(
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        val call = okHttpClient.newCall(request)
-        activeCalls.add(call)
-
-        var interactionId: String? = previousInteractionId
-        val textBuf = StringBuilder()
-        val thoughtBuf = StringBuilder()
-        val toolCalls = mutableListOf<ParsedToolCall>()
-        val generatedMedia = mutableListOf<GeneratedMedia>()
-        var promptTokens = 0
-        var outputTokens = 0
-        var totalTokens = 0
-
-        // Partial function call buffers keyed by step/call index
-        val pendingFnName = LinkedHashMap<String, String>()
-        val pendingFnArgs = LinkedHashMap<String, StringBuilder>()
-
-        try {
-            val response = call.execute()
-            response.use { resp ->
-                if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string().orEmpty().take(500)
-                    throw InferenceException(
-                        code = InferenceException.CODE_CLOUD_HTTP_ERROR,
-                        message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} HTTP ${resp.code}: $errBody",
-                        recoverable = resp.code >= 500 || resp.code == 429
-                    )
-                }
-
-                val body = resp.body ?: throw IOException("Empty response body from Interactions API")
-                val source = body.source()
-                var currentEvent = ""
-                val dataLines = StringBuilder()
-
-                fun dispatchEvent() {
-                    val rawData = dataLines.toString().trim()
-                    dataLines.clear()
-                    val eventType = currentEvent
-                    currentEvent = ""
-                    if (rawData.isEmpty() || rawData == "[DONE]") return
-
-                    val obj = runCatching { json.parseToJsonElement(rawData) as? JsonObject }.getOrNull() ?: return
-                    val resolvedType = eventType.ifBlank {
-                        (obj["event"] as? JsonPrimitive)?.contentOrNull
-                            ?: (obj["type"] as? JsonPrimitive)?.contentOrNull
-                            ?: ""
-                    }
-
-                    // Capture interaction_id whenever present
-                    ((obj["interaction_id"] ?: obj["id"] ?: (obj["interaction"] as? JsonObject)?.get("id")) as? JsonPrimitive)
-                        ?.contentOrNull
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { interactionId = it }
-
-                    when (resolvedType) {
-                        "interaction.created" -> Unit
-
-                        "step.start" -> {
-                            val step = (obj["step"] as? JsonObject) ?: obj
-                            val stepId = (step["id"] as? JsonPrimitive)?.contentOrNull ?: "0"
-                            val fnObj = step["function_call"] as? JsonObject
-                            if (fnObj != null) {
-                                val fnName = (fnObj["name"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                                val cid = (fnObj["id"] as? JsonPrimitive)?.contentOrNull ?: stepId
-                                pendingFnName[cid] = fnName
-                                pendingFnArgs.getOrPut(cid) { StringBuilder() }
-                                val argsEl = fnObj["arguments"]
-                                if (argsEl is JsonObject) {
-                                    val parsed = ParsedToolCall(cid, fnName, argsEl)
-                                    if (toolCalls.none { it.callId == cid }) {
-                                        toolCalls.add(parsed)
-                                        trySend(EngineTurnEvent.ToolCallEmitted(parsed))
-                                    }
-                                }
-                            }
-                        }
-
-                        "step.delta", "content.delta" -> {
-                            val delta = (obj["delta"] as? JsonObject) ?: obj
-                            val deltaType = (delta["type"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-
-                            when (deltaType) {
-                                "text" -> {
-                                    val t = (delta["text"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                                    if (t.isNotEmpty()) {
-                                        textBuf.append(t)
-                                        trySend(EngineTurnEvent.TextDelta(t))
-                                    }
-                                }
-                                "thought_summary", "thought" -> {
-                                    val t = (delta["text"] as? JsonPrimitive)?.contentOrNull
-                                        ?: (delta["summary"] as? JsonPrimitive)?.contentOrNull
-                                        ?: (delta["thought"] as? JsonPrimitive)?.contentOrNull
-                                        ?: ""
-                                    if (t.isNotEmpty()) {
-                                        thoughtBuf.append(t)
-                                        trySend(EngineTurnEvent.ThoughtDelta(t))
-                                    }
-                                }
-                                "image" -> {
-                                    val mime = (delta["mime_type"] as? JsonPrimitive)?.contentOrNull
-                                        ?: (delta["mimeType"] as? JsonPrimitive)?.contentOrNull
-                                        ?: "image/png"
-                                    val b64 = (delta["data"] as? JsonPrimitive)?.contentOrNull
-                                        ?: (delta["bytes"] as? JsonPrimitive)?.contentOrNull
-                                        ?: ""
-                                    if (b64.isNotEmpty()) {
-                                        val media = GeneratedMedia(mime, b64)
-                                        generatedMedia.add(media)
-                                        trySend(EngineTurnEvent.MediaGenerated(media))
-                                    }
-                                }
-                                "function_call" -> {
-                                    val cid = (delta["id"] as? JsonPrimitive)?.contentOrNull ?: "fn_${pendingFnName.size}"
-                                    (delta["name"] as? JsonPrimitive)?.contentOrNull?.let { pendingFnName[cid] = it }
-                                    val argsEl = delta["arguments"]
-                                    if (argsEl is JsonObject) {
-                                        val name = pendingFnName[cid].orEmpty()
-                                        if (name.isNotBlank() && toolCalls.none { it.callId == cid }) {
-                                            val parsed = ParsedToolCall(cid, name, argsEl)
-                                            toolCalls.add(parsed)
-                                            trySend(EngineTurnEvent.ToolCallEmitted(parsed))
-                                        }
-                                    } else if (argsEl is JsonPrimitive) {
-                                        pendingFnArgs.getOrPut(cid) { StringBuilder() }.append(argsEl.content)
-                                    }
-                                }
-                                else -> {
-                                    (delta["text"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }?.let {
-                                        textBuf.append(it)
-                                        trySend(EngineTurnEvent.TextDelta(it))
-                                    }
-                                }
-                            }
-                        }
-
-                        "step.stop" -> {
-                            val step = (obj["step"] as? JsonObject) ?: obj
-                            val cid = (step["id"] as? JsonPrimitive)?.contentOrNull
-                                ?: ((step["function_call"] as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull
-                            if (cid != null && pendingFnName.containsKey(cid) && toolCalls.none { it.callId == cid }) {
-                                val rawArgs = pendingFnArgs[cid]?.toString().orEmpty()
-                                val argsObj = runCatching {
-                                    if (rawArgs.isBlank()) JsonObject(emptyMap())
-                                    else (json.parseToJsonElement(rawArgs) as? JsonObject) ?: JsonObject(emptyMap())
-                                }.getOrDefault(JsonObject(emptyMap()))
-                                val parsed = ParsedToolCall(cid, pendingFnName[cid].orEmpty(), argsObj)
-                                toolCalls.add(parsed)
-                                trySend(EngineTurnEvent.ToolCallEmitted(parsed))
-                            }
-                        }
-
-                        "interaction.completed", "interaction.complete" -> {
-                            val interaction = (obj["interaction"] as? JsonObject) ?: obj
-                            (interaction["usage"] as? JsonObject)?.let { u ->
-                                promptTokens = (u["total_input_tokens"] as? JsonPrimitive)?.intOrNull
-                                    ?: (u["input_tokens"] as? JsonPrimitive)?.intOrNull
-                                    ?: promptTokens
-                                outputTokens = (u["total_output_tokens"] as? JsonPrimitive)?.intOrNull
-                                    ?: (u["output_tokens"] as? JsonPrimitive)?.intOrNull
-                                    ?: outputTokens
-                                totalTokens = (u["total_tokens"] as? JsonPrimitive)?.intOrNull
-                                    ?: (promptTokens + outputTokens)
-                            }
-                            // Final outputs fallback (handles servers returning complete outputs at end)
-                            val outputsEl = interaction["outputs"]
-                            if (outputsEl is JsonArray) {
-                                for (item in outputsEl) {
-                                    val outObj = item as? JsonObject ?: continue
-                                    when ((outObj["type"] as? JsonPrimitive)?.contentOrNull) {
-                                        "function_call" -> {
-                                            val cid = (outObj["id"] as? JsonPrimitive)?.contentOrNull
-                                                ?: "fn_${UUID.randomUUID().toString().take(8)}"
-                                            val name = (outObj["name"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                                            val args = outObj["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-                                            if (name.isNotBlank() && toolCalls.none { it.callId == cid }) {
-                                                val parsed = ParsedToolCall(cid, name, args)
-                                                toolCalls.add(parsed)
-                                                trySend(EngineTurnEvent.ToolCallEmitted(parsed))
-                                            }
-                                        }
-                                        "image" -> {
-                                            val b64 = (outObj["data"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                                            val mime = (outObj["mime_type"] as? JsonPrimitive)?.contentOrNull ?: "image/png"
-                                            if (b64.isNotEmpty() && generatedMedia.none { it.base64Data == b64 }) {
-                                                val m = GeneratedMedia(mime, b64)
-                                                generatedMedia.add(m)
-                                                trySend(EngineTurnEvent.MediaGenerated(m))
-                                            }
-                                        }
-                                        "text" -> {
-                                            if (textBuf.isEmpty()) {
-                                                (outObj["text"] as? JsonPrimitive)?.contentOrNull?.let {
-                                                    textBuf.append(it)
-                                                    trySend(EngineTurnEvent.TextDelta(it))
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        "error" -> {
-                            val errMsg = ((obj["error"] as? JsonObject)?.get("message") as? JsonPrimitive)?.contentOrNull
-                                ?: (obj["message"] as? JsonPrimitive)?.contentOrNull
-                                ?: rawData
-                            throw InferenceException(
+        val parser = GeminiInteractionStreamParser(previousInteractionId)
+        val finished = kotlinx.coroutines.CompletableDeferred<Throwable?>()
+        val eventSource = okhttp3.sse.EventSources.createFactory(okHttpClient).newEventSource(
+            request,
+            object : okhttp3.sse.EventSourceListener() {
+                override fun onEvent(
+                    eventSource: okhttp3.sse.EventSource,
+                    id: String?,
+                    type: String?,
+                    data: String
+                ) {
+                    try {
+                        parser.onSseEvent(type.orEmpty(), data).forEach { trySend(it) }
+                    } catch (streamErr: GeminiInteractionStreamException) {
+                        finished.complete(
+                            InferenceException(
                                 code = InferenceException.CODE_CLOUD_HTTP_ERROR,
-                                message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} Stream error: $errMsg",
+                                message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} Stream error: ${streamErr.message}",
                                 recoverable = true
                             )
-                        }
+                        )
+                        eventSource.cancel()
                     }
                 }
 
-                while (!source.exhausted()) {
-                    val line = source.readUtf8Line() ?: break
-                    when {
-                        line.isEmpty() -> dispatchEvent()
-                        line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
-                        line.startsWith("data:") -> {
-                            if (dataLines.isNotEmpty()) dataLines.append('\n')
-                            dataLines.append(line.removePrefix("data:").trim())
-                        }
-                    }
+                override fun onClosed(eventSource: okhttp3.sse.EventSource) {
+                    finished.complete(null)
                 }
-                if (dataLines.isNotEmpty()) dispatchEvent()
+
+                override fun onFailure(
+                    eventSource: okhttp3.sse.EventSource,
+                    t: Throwable?,
+                    response: okhttp3.Response?
+                ) {
+                    val failure = when {
+                        response != null && !response.isSuccessful -> {
+                            val errBody = response.body?.string().orEmpty().take(500)
+                            InferenceException(
+                                code = InferenceException.CODE_CLOUD_HTTP_ERROR,
+                                message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} HTTP ${response.code}: $errBody",
+                                recoverable = response.code >= 500 || response.code == 429
+                            )
+                        }
+                        t is IOException -> InferenceException(
+                            code = InferenceException.CODE_CLOUD_HTTP_ERROR,
+                            message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} Network failure: ${t.message}",
+                            recoverable = true,
+                            cause = t
+                        )
+                        t != null -> t
+                        else -> InferenceException(
+                            code = InferenceException.CODE_CLOUD_HTTP_ERROR,
+                            message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} SSE stream failed",
+                            recoverable = true
+                        )
+                    }
+                    finished.complete(failure)
+                }
             }
-        } catch (e: IOException) {
-            if (call.isCanceled()) {
-                throw InferenceException(
-                    code = InferenceException.CODE_CANCELLED,
-                    message = "Cloud interaction cancelled",
-                    recoverable = true,
-                    cause = e
-                )
+        )
+        activeEventSources.add(eventSource)
+
+        try {
+            val failure = finished.await()
+            if (failure != null) {
+                throw failure
             }
-            throw InferenceException(
-                code = InferenceException.CODE_CLOUD_HTTP_ERROR,
-                message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} Network failure: ${e.message}",
-                recoverable = true,
-                cause = e
-            )
         } finally {
-            activeCalls.remove(call)
+            activeEventSources.remove(eventSource)
+            runCatching { eventSource.cancel() }
         }
 
+        parser.finalizePendingToolCalls().forEach { trySend(it) }
+
         val latencyMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+        var promptTokens = parser.promptTokens
+        var outputTokens = parser.outputTokens
+        var totalTokens = parser.totalTokens
         if (totalTokens == 0) {
-            outputTokens = ((textBuf.length + thoughtBuf.length) / 3.8).toInt().coerceAtLeast(1)
+            outputTokens = ((parser.text.length + parser.thought.length) / 3.8).toInt().coerceAtLeast(1)
             totalTokens = promptTokens + outputTokens
         }
         val tps = (outputTokens * 1000f / latencyMs).coerceAtLeast(0f)
@@ -372,16 +205,16 @@ class GeminiCloudEngine(
         trySend(
             EngineTurnEvent.Completed(
                 EngineTurnResult(
-                    text = textBuf.toString(),
-                    thought = thoughtBuf.toString(),
-                    toolCalls = toolCalls,
-                    generatedMedia = generatedMedia,
+                    text = parser.text,
+                    thought = parser.thought,
+                    toolCalls = parser.parsedToolCalls,
+                    generatedMedia = parser.media,
                     promptTokens = promptTokens,
                     outputTokens = outputTokens,
                     totalTokens = totalTokens,
                     latencyMs = latencyMs,
                     tokensPerSec = tps,
-                    interactionId = interactionId,
+                    interactionId = parser.interactionId,
                     modelName = model,
                     venue = ComputeVenue.CLOUD_GEMINI
                 )
@@ -389,8 +222,7 @@ class GeminiCloudEngine(
         )
         close()
         awaitClose {
-            activeCalls.remove(call)
-            runCatching { call.cancel() }
+            activeEventSources.forEach { runCatching { it.cancel() } }
         }
     }.flowOn(Dispatchers.IO)
 
@@ -583,6 +415,9 @@ class GeminiCloudEngine(
     ): JsonObject = buildJsonObject {
         put("model", model)
         put("stream", stream)
+        if (stream) {
+            put("stream_function_call_arguments", true)
+        }
         if (!previousInteractionId.isNullOrBlank()) {
             put("previous_interaction_id", previousInteractionId)
         }
@@ -590,15 +425,21 @@ class GeminiCloudEngine(
             put("system_instruction", systemPrompt)
         }
 
-        // Encode input items (only new tail items when chaining previousInteractionId).
+        // When chaining, the Interactions API already holds prior steps. Resume with
+        // function_result items only; otherwise send the enabled conversation history.
         val inputItems = if (!previousInteractionId.isNullOrBlank()) {
             val lastModelIdx = historyBlocks.indexOfLast { it.role == ContextBlockRole.MODEL }
             val tail = if (lastModelIdx >= 0 && lastModelIdx + 1 < historyBlocks.size) {
                 historyBlocks.subList(lastModelIdx + 1, historyBlocks.size)
             } else {
-                historyBlocks.takeLast(2)
+                historyBlocks.takeLastWhile {
+                    it.role == ContextBlockRole.TOOL_CALL ||
+                        it.role == ContextBlockRole.TOOL_RESULT ||
+                        it.role == ContextBlockRole.USER
+                }.ifEmpty { historyBlocks.takeLast(2) }
             }
-            tail
+            val results = tail.filter { it.role == ContextBlockRole.TOOL_RESULT }
+            results.ifEmpty { tail.filter { it.role == ContextBlockRole.USER } }
         } else {
             historyBlocks.filter { it.isEnabledInContext && it.role != ContextBlockRole.SYSTEM && it.role != ContextBlockRole.THOUGHT }
         }
@@ -638,13 +479,15 @@ class GeminiCloudEngine(
                                 put("type", "function_result")
                                 put("call_id", tr.callId)
                                 put("name", tr.toolName)
-                                put(
-                                    "result",
-                                    buildJsonObject {
-                                        put("is_error", tr.isError)
-                                        put("content", b.text)
+                                put("is_error", tr.isError)
+                                putJsonObject("result") {
+                                    putJsonArray("content") {
+                                        addJsonObject {
+                                            put("type", "text")
+                                            put("text", b.text)
+                                        }
                                     }
-                                )
+                                }
                             }
                         }
                     }
@@ -679,6 +522,7 @@ class GeminiCloudEngine(
             put("max_output_tokens", sampling.maxOutputTokens)
             if (sampling.thinkingLevel.isNotBlank() && sampling.thinkingLevel != "off") {
                 put("thinking_level", sampling.thinkingLevel)
+                put("thinking_summaries", "auto")
             }
             if (requestImageOutput) {
                 put("response_modalities", buildJsonArray {
