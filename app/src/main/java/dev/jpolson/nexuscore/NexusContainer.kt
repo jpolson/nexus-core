@@ -56,6 +56,11 @@ import dev.jpolson.nexuscore.mcp.nativepack.ScreenDumpResult
 import dev.jpolson.nexuscore.mcp.nativepack.ScreenNodeInfo
 import dev.jpolson.nexuscore.mcp.nativepack.ScreenRect
 import dev.jpolson.nexuscore.mcp.nativepack.SkillMemoryBridgePort
+import dev.jpolson.nexuscore.mcp.python.ArchPythonExecutor
+import dev.jpolson.nexuscore.mcp.python.DevicePythonExecutor
+import dev.jpolson.nexuscore.mcp.python.LocalPythonExecutor
+import dev.jpolson.nexuscore.mcp.python.PythonScriptMcpProvider
+import dev.jpolson.nexuscore.mcp.python.PythonToolRepository
 import dev.jpolson.nexuscore.mcp.nativepack.SkillSummaryInfo
 import dev.jpolson.nexuscore.mcp.remote.RemoteMcpClient
 import dev.jpolson.nexuscore.mcp.remote.RemoteServerConfig
@@ -145,6 +150,15 @@ class NexusContainer(context: Context) {
         soulMemoryGraph = soulMemoryGraph,
         repository = repository,
         automationScheduler = automationScheduler
+    )
+
+    val pythonToolRepository = PythonToolRepository(appContext)
+    val pythonScriptMcpProvider = PythonScriptMcpProvider(
+        catalogLoader = { pythonToolRepository.loadCatalog() },
+        executor = DevicePythonExecutor(
+            local = LocalPythonExecutor(),
+            arch = ArchPythonExecutor(archBridge)
+        )
     )
 
     val nativePhoneMcpProvider = NativePhoneMcpProvider(
@@ -367,7 +381,9 @@ class NexusContainer(context: Context) {
 
     fun initialize() {
         // Register all 5 MCP layers
+        pythonToolRepository.ensureSeeded()
         mcpMesh.registerProvider(nativePhoneMcpProvider)
+        mcpMesh.registerProvider(pythonScriptMcpProvider)
         mcpMesh.registerProvider(appFunctionsBridge)
         mcpMesh.registerProvider(omaArchMcpProvider)
         mcpMesh.registerProvider(reverseServerMetaProvider)

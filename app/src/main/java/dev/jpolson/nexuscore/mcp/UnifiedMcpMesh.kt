@@ -525,7 +525,8 @@ class UnifiedMcpMesh : McpMeshRegistry {
             "memory_ops" to listOf("memory", "remember", "recall", "fact", "soul", "graph", "note"),
             "automation_ops" to listOf("automation", "trigger", "cron", "recurring", "rule"),
             "mcp_call" to listOf("mcp", "remote", "appfunction", "external tool", "server"),
-            "camera_snap" to listOf("camera", "photo", "snap", "picture", "selfie")
+            "camera_snap" to listOf("camera", "photo", "snap", "picture", "selfie"),
+            "python_tools" to listOf("python", "script", "hash", "sha256", "json extract", "word count", "utc")
         )
 
         private fun initialLayerMap(): Map<McpLayerSource, LayerTelemetry> =

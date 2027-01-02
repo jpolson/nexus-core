@@ -1,0 +1,54 @@
+{
+  "tools": [
+    {
+      "name": "py_text_stats",
+      "title": "Text Stats",
+      "description": "Count characters, words, and lines in text.",
+      "script": "scripts/text_stats.py",
+      "riskTier": "READ_ONLY",
+      "parameters": [
+        {"name": "text", "type": "string", "description": "Input text", "required": true}
+      ]
+    },
+    {
+      "name": "py_json_extract",
+      "title": "JSON Extract",
+      "description": "Extract a dotted path from a JSON document.",
+      "script": "scripts/json_extract.py",
+      "riskTier": "READ_ONLY",
+      "parameters": [
+        {"name": "document", "type": "string", "description": "JSON document text", "required": true},
+        {"name": "path", "type": "string", "description": "Dotted path such as user.name", "required": true}
+      ]
+    },
+    {
+      "name": "py_sha256_text",
+      "title": "SHA-256 Text",
+      "description": "Return the SHA-256 hex digest of text.",
+      "script": "scripts/sha256_text.py",
+      "riskTier": "READ_ONLY",
+      "parameters": [
+        {"name": "text", "type": "string", "description": "Input text", "required": true}
+      ]
+    },
+    {
+      "name": "py_utc_now",
+      "title": "UTC Now",
+      "description": "Return the current UTC timestamp.",
+      "script": "scripts/utc_now.py",
+      "riskTier": "READ_ONLY",
+      "parameters": []
+    },
+    {
+      "name": "py_line_filter",
+      "title": "Line Filter",
+      "description": "Keep lines that contain a case-insensitive substring.",
+      "script": "scripts/line_filter.py",
+      "riskTier": "READ_ONLY",
+      "parameters": [
+        {"name": "text", "type": "string", "description": "Multiline input", "required": true},
+        {"name": "contains", "type": "string", "description": "Substring to keep", "required": true}
+      ]
+    }
+  ]
+}
