@@ -53,5 +53,15 @@ class CommandChatUiPolicyTest {
                 showingEmptyStandby = false
             )
         )
+        assertEquals(
+            3,
+            CommandChatUiPolicy.latestItemIndex(
+                visibleBlockCount = 3,
+                hasLiveThought = false,
+                hasStreamingModelText = false,
+                showingEmptyStandby = false,
+                hasPartialTranscript = true
+            )
+        )
     }
 }

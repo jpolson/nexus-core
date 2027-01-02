@@ -139,269 +139,21 @@ class NexusContainer(context: Context) {
     val remoteMcpClient = RemoteMcpClient(okHttpClient)
     val mcpMesh = UnifiedMcpMesh()
 
-    private fun AccessibilityActionResult.toScreenResult(): ScreenActionResult = when (this) {
-        is AccessibilityActionResult.Success -> ScreenActionResult(true, detail)
-        is AccessibilityActionResult.Rejected -> ScreenActionResult(false, "[$code] $reason")
-        is AccessibilityActionResult.Failed -> ScreenActionResult(false, reason)
-    }
-
-    private val accessibilityBridgePort = object : AccessibilityBridgePort {
-        override fun isConnected(): Boolean = NexusAccessibilityService.isConnected.value
-
-        override fun getNexusOverlayBounds(): List<ScreenRect> {
-            val r = ServicePortRegistry.overlayBounds.value ?: return emptyList()
-            return listOf(ScreenRect(r.left, r.top, r.right, r.bottom))
-        }
-
-        override suspend fun dumpInteractiveTree(maxNodes: Int): ScreenDumpResult {
-            val svc = NexusAccessibilityService.instance
-                ?: return AccessibilityBridgePort.NO_OP.dumpInteractiveTree(maxNodes)
-            val snap = svc.dumpScreenTree()
-            val mapped = snap.interactiveNodes.take(maxNodes).map { node ->
-                ScreenNodeInfo(
-                    index = node.index,
-                    role = node.className.substringAfterLast('.'),
-                    label = node.text.orEmpty().ifBlank { node.contentDescription.orEmpty() },
-                    viewId = node.viewId.orEmpty(),
-                    packageName = node.packageName,
-                    bounds = ScreenRect(
-                        node.boundsInScreen.left,
-                        node.boundsInScreen.top,
-                        node.boundsInScreen.right,
-                        node.boundsInScreen.bottom
-                    ),
-                    clickable = node.clickable,
-                    editable = node.editable,
-                    scrollable = node.scrollable
-                )
-            }
-            return ScreenDumpResult(activePackage = snap.activePackage.orEmpty(), nodes = mapped)
-        }
-
-        override suspend fun findNodes(query: String): List<ScreenNodeInfo> {
-            val q = query.trim().lowercase()
-            return dumpInteractiveTree(96).nodes.filter {
-                it.label.lowercase().contains(q) ||
-                    it.viewId.lowercase().contains(q) ||
-                    it.role.lowercase().contains(q)
-            }
-        }
-
-        override suspend fun clickNode(index: Int): ScreenActionResult {
-            val svc = NexusAccessibilityService.instance
-                ?: return ScreenActionResult(false, "AccessibilityService not connected")
-            return svc.performClick(index.toString()).toScreenResult()
-        }
-
-        override suspend fun clickAt(x: Int, y: Int): ScreenActionResult {
-            val svc = NexusAccessibilityService.instance
-                ?: return ScreenActionResult(false, "AccessibilityService not connected")
-            return svc.performClick("$x,$y").toScreenResult()
-        }
-
-        override suspend fun inputText(index: Int?, text: String): ScreenActionResult {
-            val svc = NexusAccessibilityService.instance
-                ?: return ScreenActionResult(false, "AccessibilityService not connected")
-            val target = index?.toString() ?: "focused"
-            return svc.performType(target, text).toScreenResult()
-        }
-
-        override suspend fun scroll(direction: String): ScreenActionResult {
-            val svc = NexusAccessibilityService.instance
-                ?: return ScreenActionResult(false, "AccessibilityService not connected")
-            return svc.performScroll(direction = direction).toScreenResult()
-        }
-
-        override suspend fun performGesture(
-            startX: Int,
-            startY: Int,
-            endX: Int,
-            endY: Int,
-            durationMs: Long
-        ): ScreenActionResult {
-            val svc = NexusAccessibilityService.instance
-                ?: return ScreenActionResult(false, "AccessibilityService not connected")
-            return svc.performGesture(
-                startX = startX.toFloat(),
-                startY = startY.toFloat(),
-                endX = endX.toFloat(),
-                endY = endY.toFloat(),
-                durationMs = durationMs
-            ).toScreenResult()
-        }
-
-        override suspend fun performGlobalAction(action: String): ScreenActionResult {
-            val svc = NexusAccessibilityService.instance
-                ?: return ScreenActionResult(false, "AccessibilityService not connected")
-            return svc.performGlobalActionByName(action).toScreenResult()
-        }
-
-        override suspend fun captureScreen(): ScreenCaptureResult {
-            val svc = NexusAccessibilityService.instance
-                ?: return ScreenCaptureResult(false, message = "AccessibilityService not connected")
-            val bmp = svc.captureScreenBitmap(hideHudTemporarily = true)
-                ?: return ScreenCaptureResult(false, message = "Screenshot capture unavailable or throttled")
-            val outDir = File(appContext.cacheDir, "captures").apply { mkdirs() }
-            val outFile = File(outDir, "screen_${System.currentTimeMillis()}.jpg")
-            FileOutputStream(outFile).use { fos ->
-                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, fos)
-            }
-            return ScreenCaptureResult(
-                success = true,
-                width = bmp.width,
-                height = bmp.height,
-                savedPath = outFile.absolutePath,
-                message = "Captured ${bmp.width}x${bmp.height} -> ${outFile.name}"
-            )
-        }
-    }
-
-    private val notificationBridgePort = object : NotificationBridgePort {
-        override fun isConnected(): Boolean = NexusNotificationListenerService.isConnected.value
-
-        override suspend fun listActiveNotifications(limit: Int): List<ActiveNotificationInfo> {
-            return NexusNotificationListenerService.activeNotificationsFlow.value
-                .take(limit)
-                .map { n ->
-                    ActiveNotificationInfo(
-                        key = n.key,
-                        packageName = n.packageName,
-                        appLabel = n.packageName.substringAfterLast('.'),
-                        title = n.title,
-                        text = n.text,
-                        postTimeMs = n.postTimeMs,
-                        canReply = n.hasReplyAction
-                    )
-                }
-        }
-
-        override suspend fun replyToNotification(key: String, replyText: String): Boolean =
-            NexusNotificationListenerService.instance?.replyToNotification(key, replyText) ?: false
-
-        override suspend fun clickNotification(key: String): Boolean =
-            NexusNotificationListenerService.instance?.triggerNotificationAction(key, 0) ?: false
-
-        override suspend fun dismissNotification(key: String): Boolean =
-            NexusNotificationListenerService.instance?.dismissNotification(key) ?: false
-    }
-
-    private val skillMemoryBridgePort = object : SkillMemoryBridgePort {
-        override suspend fun listSkills(): List<SkillSummaryInfo> =
-            skillEngine.listSkills().map {
-                SkillSummaryInfo(it.slug, it.name, it.description, it.version)
-            }
-
-        override suspend fun readSkill(slug: String): String? =
-            skillEngine.getSkill(slug)?.rawContent
-
-        override suspend fun saveSkill(slug: String, title: String, content: String): String {
-            val doc = skillEngine.saveSkill(
-                name = title.ifBlank { slug },
-                description = "Agent-authored procedural skill",
-                tags = listOf("self-evolved", "agent"),
-                instructions = content,
-                slug = slug
-            )
-            return "Saved SKILL.md '${doc.slug}' v${doc.version}"
-        }
-
-        override suspend fun revertSkill(slug: String): String? =
-            skillEngine.revertToPrevious(slug)?.let { "Reverted '${it.slug}' to v${it.version}" }
-
-        override suspend fun queryMemories(query: String, limit: Int): List<MemoryHitInfo> =
-            soulMemoryGraph.queryRelevantMemoriesScored(query, limit).map { hit ->
-                MemoryHitInfo(
-                    nodeId = hit.node.nodeId,
-                    label = hit.node.label,
-                    kind = hit.node.kind,
-                    content = hit.node.content,
-                    score = hit.score
-                )
-            }
-
-        override suspend fun saveMemory(label: String, kind: String, content: String): MemoryHitInfo {
-            val node = soulMemoryGraph.addOrUpdateMemory(label = label, kind = kind, content = content)
-            return MemoryHitInfo(node.nodeId, node.label, node.kind, node.content, 1f)
-        }
-
-        override suspend fun linkMemories(fromLabel: String, relation: String, targetLabel: String): String {
-            val nodes = soulMemoryGraph.getAllNodes()
-            val from = nodes.firstOrNull { it.label.equals(fromLabel, ignoreCase = true) }
-                ?: soulMemoryGraph.addOrUpdateMemory(fromLabel, "CONCEPT", fromLabel)
-            val to = nodes.firstOrNull { it.label.equals(targetLabel, ignoreCase = true) }
-                ?: soulMemoryGraph.addOrUpdateMemory(targetLabel, "CONCEPT", targetLabel)
-            val edge = soulMemoryGraph.linkMemories(from.nodeId, to.nodeId, relation)
-            return "Linked '${from.label}' -[${edge.relation}]-> '${to.label}'"
-        }
-
-        override suspend fun listAutomations(): List<AutomationInfo> =
-            repository.observeAutomationTriggers().firstOrNull().orEmpty().map {
-                AutomationInfo(
-                    triggerId = it.triggerId,
-                    name = it.name,
-                    triggerType = it.triggerType,
-                    filterPattern = it.filterPattern,
-                    cronExpr = it.cronExpr,
-                    promptTemplate = it.promptTemplate,
-                    enabled = it.enabled
-                )
-            }
-
-        override suspend fun createAutomation(
-            name: String,
-            triggerType: String,
-            filter: String,
-            cron: String,
-            prompt: String
-        ): AutomationInfo {
-            val id = "trg_${UUID.randomUUID().toString().take(8)}"
-            val entity = AutomationTriggerEntity(
-                triggerId = id,
-                name = name,
-                triggerType = triggerType.uppercase(),
-                filterPattern = filter,
-                cronExpr = cron,
-                promptTemplate = prompt,
-                enabled = true,
-                lastFiredMs = 0L
-            )
-            repository.upsertAutomationTrigger(entity)
-            if (entity.triggerType == "CRON") {
-                automationScheduler.schedulePeriodicCron(id, 60L, prompt)
-            }
-            return AutomationInfo(id, name, entity.triggerType, filter, cron, prompt, true)
-        }
-
-        override suspend fun toggleAutomation(nameOrId: String, enabled: Boolean): Boolean {
-            val all = repository.observeAutomationTriggers().firstOrNull().orEmpty()
-            val target = all.firstOrNull {
-                it.triggerId.equals(nameOrId, ignoreCase = true) ||
-                    it.name.equals(nameOrId, ignoreCase = true)
-            } ?: return false
-            repository.setAutomationTriggerEnabled(target.triggerId, enabled)
-            if (!enabled) automationScheduler.cancelTrigger(target.triggerId)
-            return true
-        }
-
-        override suspend fun deleteAutomation(nameOrId: String): Boolean {
-            val all = repository.observeAutomationTriggers().firstOrNull().orEmpty()
-            val target = all.firstOrNull {
-                it.triggerId.equals(nameOrId, ignoreCase = true) ||
-                    it.name.equals(nameOrId, ignoreCase = true)
-            } ?: return false
-            automationScheduler.cancelTrigger(target.triggerId)
-            repository.deleteAutomationTrigger(target.triggerId)
-            return true
-        }
-    }
+    val mcpBridgePorts = NexusMcpBridgePorts(
+        appContext = appContext,
+        skillEngine = skillEngine,
+        soulMemoryGraph = soulMemoryGraph,
+        repository = repository,
+        automationScheduler = automationScheduler
+    )
 
     val nativePhoneMcpProvider = NativePhoneMcpProvider(
         context = appContext,
         shizukuBridge = shizukuBridge,
         archBridge = archBridge,
-        accessibilityPort = accessibilityBridgePort,
-        notificationPort = notificationBridgePort,
-        skillMemoryPort = skillMemoryBridgePort,
+        accessibilityPort = mcpBridgePorts.accessibilityBridgePort,
+        notificationPort = mcpBridgePorts.notificationBridgePort,
+        skillMemoryPort = mcpBridgePorts.skillMemoryBridgePort,
         allMeshToolsProvider = { mcpMesh.toolsFlow.value },
         meshCallDelegate = { call -> mcpMesh.executeToolCall(call) }
     )
@@ -664,70 +416,15 @@ class NexusContainer(context: Context) {
         // Share voice engines with VoiceSessionService
         VoiceSessionService.registerSharedEngines(audioCaptureHub, localVoiceEngine, geminiLiveEngine)
 
-        val voicePort = object : VoiceOrchestratorPort {
-            override suspend fun onTranscriptFinalized(
-                transcript: String,
-                isVoiceMode: Boolean,
-                fromWakeWord: Boolean
-            ) {
-                orchestrator.runTurn(
-                    OrchestratorRunConfig(
-                        sessionId = NexusRepository.DEFAULT_SESSION_ID,
-                        userQuery = transcript,
-                        routingPolicy = vault.routingPolicyMode
-                    )
-                ).collect { ev ->
-                    if (isVoiceMode && ev is dev.jpolson.nexuscore.core.contract.AgentStreamEvent.TextDelta) {
-                        localVoiceEngine.speakStreamingDelta(ev.delta)
-                    } else if (isVoiceMode && ev is dev.jpolson.nexuscore.core.contract.AgentStreamEvent.Completed) {
-                        localVoiceEngine.flushStreamingSpeech()
-                    }
-                }
-            }
-
-            override suspend fun listLiveTools(): List<McpToolDefinition> =
-                mcpMesh.toolsFlow.value.take(16)
-
-            override suspend fun executeToolCall(call: McpToolCall): McpToolResult =
-                mcpMesh.executeToolCall(call)
-
-            override fun onLiveTurnCompleted(userText: String?, modelText: String?) {
-                appScope.launch {
-                    if (!userText.isNullOrBlank()) {
-                        repository.upsertContextBlock(
-                            ContextBlock(
-                                blockId = "blk_${UUID.randomUUID().toString().take(8)}",
-                                sessionId = NexusRepository.DEFAULT_SESSION_ID,
-                                role = ContextBlockRole.USER,
-                                text = userText,
-                                venue = ComputeVenue.CLOUD_GEMINI_LIVE_DUPLEX,
-                                modelId = "gemini-live-duplex-1"
-                            )
-                        )
-                    }
-                    if (!modelText.isNullOrBlank()) {
-                        repository.upsertContextBlock(
-                            ContextBlock(
-                                blockId = "blk_${UUID.randomUUID().toString().take(8)}",
-                                sessionId = NexusRepository.DEFAULT_SESSION_ID,
-                                role = ContextBlockRole.MODEL,
-                                text = modelText,
-                                venue = ComputeVenue.CLOUD_GEMINI_LIVE_DUPLEX,
-                                modelId = "gemini-live-duplex-1"
-                            )
-                        )
-                    }
-                }
-            }
-
-            override fun markContextTainted(source: String) {
-                appScope.launch {
-                    repository.markSessionTainted(NexusRepository.DEFAULT_SESSION_ID, source)
-                }
-            }
-        }
-        VoicePortRegistry.register(voicePort)
-        geminiLiveEngine.bindOrchestrator(voicePort)
+        NexusVoiceBinder.register(
+            appScope = appScope,
+            orchestrator = orchestrator,
+            routingPolicyMode = { vault.routingPolicyMode },
+            localVoiceEngine = localVoiceEngine,
+            geminiLiveEngine = geminiLiveEngine,
+            mcpMesh = mcpMesh,
+            repository = repository
+        )
 
         // Register MeshHostPort & ServiceCoordinatorPort
         ServicePortRegistry.registerMeshHostPort(object : MeshHostPort {
@@ -762,69 +459,7 @@ class NexusContainer(context: Context) {
             }
         })
 
-        // Register Tactical Cyber-HUD Pill Composable into Overlay Service
-        ServicePortRegistry.registerOverlayContentFactory(OverlayContentFactory { controller ->
-            val snap by controller.hudSnapshot.collectAsState()
-            val isExpanded by controller.isExpanded.collectAsState()
-            val isDocked by controller.isDocked.collectAsState()
-            val isEditorFocused by controller.isEditorFocused.collectAsState()
-
-            val mode = when {
-                isExpanded -> HudPillMode.EXPANDED
-                isDocked -> HudPillMode.EDGE_BLADE
-                else -> HudPillMode.COLLAPSED
-            }
-            val runPhase = when {
-                snap.activeHitl != null -> AgentRunPhase.HITL_HOLD
-                snap.voiceState == VoiceSessionState.LISTENING -> AgentRunPhase.LISTENING
-                snap.voiceState == VoiceSessionState.SPEAKING -> AgentRunPhase.SPEAKING
-                snap.voiceState == VoiceSessionState.THINKING -> AgentRunPhase.THINKING
-                else -> AgentRunPhase.IDLE
-            }
-            NexusTheme(
-                venue = snap.activeVenue,
-                localLocked = snap.isLocalLocked,
-                hitlActive = snap.activeHitl != null
-            ) {
-                CyberHudPillComposable(
-                    state = HudPillUiState(
-                        mode = mode,
-                        activeVenue = snap.activeVenue,
-                        runPhase = runPhase,
-                        tickerText = snap.tickerLabel,
-                        audioRmsLevel = snap.orbRmsLevel,
-                        isListening = snap.voiceState == VoiceSessionState.LISTENING,
-                        localLocked = snap.isLocalLocked,
-                        isEditorFocused = isEditorFocused,
-                        pendingHitl = snap.activeHitl
-                    ),
-                    onSetMode = { targetMode ->
-                        controller.notifyUserInteraction()
-                        when (targetMode) {
-                            HudPillMode.EXPANDED -> controller.setExpanded(true)
-                            HudPillMode.EDGE_BLADE -> {
-                                controller.setExpanded(false)
-                                controller.setDocked(true)
-                            }
-                            HudPillMode.COLLAPSED -> {
-                                controller.setExpanded(false)
-                                controller.setDocked(false)
-                            }
-                        }
-                    },
-                    onOpenCockpit = { controller.openMainApp() },
-                    onPushToTalkChanged = { pressed ->
-                        if (pressed) controller.startHoldToTalk() else controller.stopHoldToTalk()
-                    },
-                    onResolveHitl = { resolution ->
-                        val reqId = snap.activeHitl?.requestId ?: ""
-                        controller.resolveHitl(reqId, resolution)
-                    },
-                    onKill = { controller.triggerKillSwitch() },
-                    onEditorFocusChanged = { focused -> controller.setEditorFocused(focused) }
-                )
-            }
-        })
+        NexusHudBinder.registerOverlayFactory()
 
         // Seed database, Soul memory constellation, remote MCP servers, and HUD sync flows
         appScope.launch {
@@ -852,37 +487,14 @@ class NexusContainer(context: Context) {
             mcpMesh.refreshAllTools()
         }
 
-        // Keep Floating HUD telemetry snapshot synchronized
-        appScope.launch {
-            combine(
-                orchestrator.activeVenue,
-                orchestrator.pendingHitl,
-                vault.routingPolicyModeFlow,
-                audioCaptureHub.rmsLevel,
-                localVoiceEngine.sessionState
-            ) { venue, hitl, policy, rms, localVoice ->
-                HudOverlaySnapshot(
-                    activeVenue = venue,
-                    voiceState = if (geminiLiveEngine.sessionState.value != VoiceSessionState.IDLE) {
-                        geminiLiveEngine.sessionState.value
-                    } else {
-                        localVoice
-                    },
-                    orbRmsLevel = rms,
-                    tickerLabel = when {
-                        hitl != null -> "HITL HOLD"
-                        orchestrator.activeRunId.value != null -> "EXEC // ${venue.name.take(9)}"
-                        else -> "STANDBY"
-                    },
-                    isLocalLocked = policy == RoutingPolicyMode.LOCAL_LOCK,
-                    partialTranscript = localVoiceEngine.partialTranscript.value,
-                    duplexCaptions = geminiLiveEngine.captions.value,
-                    activeHitl = hitl
-                )
-            }.collect { snap ->
-                ServicePortRegistry.setHudSnapshot(snap)
-            }
-        }
+        NexusHudBinder.startSnapshotSync(
+            appScope = appScope,
+            orchestrator = orchestrator,
+            vaultRoutingPolicyModeFlow = vault.routingPolicyModeFlow,
+            audioCaptureHub = audioCaptureHub,
+            localVoiceEngine = localVoiceEngine,
+            geminiLiveEngine = geminiLiveEngine
+        )
 
         // Final transcripts dispatch once through VoicePortRegistry (LocalVoiceEngine.onResults).
         // A second collector here previously ran every utterance twice.
@@ -957,13 +569,6 @@ class NexusContainer(context: Context) {
     }
 
     fun startHudOverlayIfPermitted() {
-        val canDraw = android.provider.Settings.canDrawOverlays(appContext) ||
-            NexusAccessibilityService.isConnected.value
-        if (canDraw) {
-            val intent = Intent(appContext, CyberHudOverlayService::class.java).apply {
-                action = CyberHudOverlayService.ACTION_SHOW_HUD
-            }
-            runCatching { appContext.startForegroundService(intent) }
-        }
+        NexusHudBinder.startHudOverlayIfPermitted(appContext)
     }
 }

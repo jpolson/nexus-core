@@ -331,7 +331,7 @@ class UnifiedMcpMesh : McpMeshRegistry {
         val enabledTools = current.filter { it.enabled }
         if (enabledTools.isEmpty()) return emptyList()
 
-        val budget = maxTools.coerceIn(2, MAX_NANO_BUDGET)
+        val budget = clampToolBudget(maxTools)
         val queryLower = userQuery.lowercase(Locale.ROOT)
         val queryTokens = queryLower.split(Regex("[^a-z0-9_]+")).filter { it.length >= 2 }
 
@@ -485,7 +485,17 @@ class UnifiedMcpMesh : McpMeshRegistry {
 
     companion object {
         const val MAX_NANO_BUDGET = 8
+        const val MAX_CLOUD_BUDGET = 16
         private const val MAX_LATENCY_SAMPLES = 32
+
+        /**
+         * Nano turns stay within the 4K / 8-tool Prefix Cache budget. Cloud callers
+         * that request more than [MAX_NANO_BUDGET] may receive up to [MAX_CLOUD_BUDGET].
+         */
+        fun clampToolBudget(maxTools: Int): Int {
+            val cap = if (maxTools > MAX_NANO_BUDGET) MAX_CLOUD_BUDGET else MAX_NANO_BUDGET
+            return maxTools.coerceIn(2, cap)
+        }
 
         private val ALWAYS_ON_META_TOOLS = setOf(
             "tool_search",

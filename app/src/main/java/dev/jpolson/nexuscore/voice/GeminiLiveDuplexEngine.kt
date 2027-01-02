@@ -33,9 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -49,7 +47,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -58,7 +55,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.exp
 import kotlin.math.log10
-import kotlin.math.max
 import kotlin.math.sqrt
 
 enum class LiveModelMode(val modelId: String) {
@@ -438,7 +434,7 @@ class GeminiLiveDuplexEngine(
                 rawBitmap
             }
 
-            val jpegBytes = compressUnderLimit(upright, MAX_JPEG_BYTES)
+            val jpegBytes = GeminiLiveJpeg.compressUnderLimit(upright, MAX_JPEG_BYTES, MAX_VISION_LONG_EDGE_PX)
             upright.recycle()
 
             if (jpegBytes != null && sessionRunning.get()) {
@@ -461,7 +457,7 @@ class GeminiLiveDuplexEngine(
                 if (service != null) {
                     val bmp = service.captureScreenBitmap(hideHudTemporarily = true)
                     if (bmp != null) {
-                        val jpegBytes = compressUnderLimit(bmp, MAX_JPEG_BYTES)
+                        val jpegBytes = GeminiLiveJpeg.compressUnderLimit(bmp, MAX_JPEG_BYTES, MAX_VISION_LONG_EDGE_PX)
                         bmp.recycle()
                         if (jpegBytes != null && sessionRunning.get()) {
                             sendVideoFrame(jpegBytes)
@@ -485,44 +481,6 @@ class GeminiLiveDuplexEngine(
         sendWsJson(payload)
     }
 
-    /**
-     * Scales long edge to <= 768 px and iteratively lowers JPEG quality until strictly < 48 KiB
-     * (WebRTC SCTP / DataChannel & WS budget).
-     */
-    private fun compressUnderLimit(source: Bitmap, maxBytes: Int): ByteArray? {
-        val scaled = scaleLongEdge(source, MAX_VISION_LONG_EDGE_PX)
-        val out = ByteArrayOutputStream()
-        try {
-            val qualities = intArrayOf(78, 64, 50, 38, 28, 20)
-            for (q in qualities) {
-                out.reset()
-                scaled.compress(Bitmap.CompressFormat.JPEG, q, out)
-                if (out.size() < maxBytes) {
-                    return out.toByteArray()
-                }
-            }
-            // Final fallback: half-scale once more
-            val smaller = scaleLongEdge(scaled, 480)
-            out.reset()
-            smaller.compress(Bitmap.CompressFormat.JPEG, 24, out)
-            if (smaller !== scaled) smaller.recycle()
-            return if (out.size() < maxBytes) out.toByteArray() else null
-        } finally {
-            if (scaled !== source) scaled.recycle()
-        }
-    }
-
-    private fun scaleLongEdge(bitmap: Bitmap, maxEdge: Int): Bitmap {
-        val w = bitmap.width
-        val h = bitmap.height
-        val longest = max(w, h)
-        if (longest <= maxEdge || longest <= 0) return bitmap
-        val ratio = maxEdge.toFloat() / longest.toFloat()
-        val newW = (w * ratio).toInt().coerceAtLeast(1)
-        val newH = (h * ratio).toInt().coerceAtLeast(1)
-        return Bitmap.createScaledBitmap(bitmap, newW, newH, true)
-    }
-
     private suspend fun createInteraction(
         apiKey: String,
         mode: LiveModelMode,
@@ -534,50 +492,19 @@ class GeminiLiveDuplexEngine(
         enableGoogleSearch: Boolean,
         silentSeedContext: String?
     ): String? = withContext(Dispatchers.IO) {
-        val bodyJson = buildJsonObject {
-            put("model", mode.modelId)
-            put("store", false)
-            put("system_instruction", systemInstruction)
-
-            if (!silentSeedContext.isNullOrBlank()) {
-                put("input", buildJsonArray {
-                    add(buildJsonObject {
-                        put("role", "user")
-                        put("input_mode", "silent")
-                        put("content", buildJsonArray {
-                            add(buildJsonObject {
-                                put("type", "text")
-                                put("text", silentSeedContext)
-                            })
-                        })
-                    })
-                })
-            }
-
-            put("generation_config", buildJsonObject {
-                put("thinking_level", thinkingLevel) // MUST be lowercase on Live Interactions!
-                put("speech_config", buildJsonArray { // MUST be array!
-                    add(buildJsonObject {
-                        put("voice", voiceName)
-                        put("language", languageCode)
-                    })
-                })
-                put("audio_config", buildJsonObject {
-                    put("input_stream", "audio/pcm;rate=16000")
-                    if (mode == LiveModelMode.LIVE_1) {
-                        put("vad_mode", "auto")
-                    }
-                })
-            })
-
-            val toolsArray = buildToolsJsonArray(tools, enableGoogleSearch)
-            if (toolsArray.isNotEmpty()) {
-                put("tools", toolsArray)
-            }
-        }.toString()
+        val bodyJson = GeminiLiveProtocol.createInteractionBody(
+            mode = mode,
+            systemInstruction = systemInstruction,
+            voiceName = voiceName,
+            languageCode = languageCode,
+            thinkingLevel = thinkingLevel,
+            tools = tools,
+            enableGoogleSearch = enableGoogleSearch,
+            silentSeedContext = silentSeedContext
+        )
 
         val request = Request.Builder()
-            .url(INTERACTIONS_REST_URL)
+            .url(GeminiLiveProtocol.INTERACTIONS_REST_URL)
             .header("x-goog-api-key", apiKey)
             .header("Content-Type", "application/json")
             .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
@@ -602,63 +529,16 @@ class GeminiLiveDuplexEngine(
         }.getOrNull()
     }
 
-    private fun buildToolsJsonArray(
-        tools: List<McpToolDefinition>,
-        enableGoogleSearch: Boolean
-    ): JsonArray = buildJsonArray {
-        if (enableGoogleSearch) {
-            add(buildJsonObject {
-                put("type", "google_search")
-            })
-        }
-        // Keep Live declarations compact & valid; declare up to 16 enabled tools
-        tools.filter { it.enabled }.take(16).forEach { tool ->
-            add(buildJsonObject {
-                put("type", "function")
-                put("name", tool.name)
-                put("description", tool.description.take(240))
-                put("parameters", tool.rawJsonSchema ?: buildJsonObject {
-                    put("type", "object")
-                    put("properties", buildJsonObject {
-                        tool.parameters.forEach { param ->
-                            put(param.name, buildJsonObject {
-                                put("type", param.type)
-                                if (param.description.isNotBlank()) {
-                                    put("description", param.description.take(120))
-                                }
-                                if (param.enumValues.isNotEmpty()) {
-                                    put("enum", buildJsonArray {
-                                        param.enumValues.forEach { add(JsonPrimitive(it)) }
-                                    })
-                                }
-                            })
-                        }
-                    })
-                    val required = tool.parameters.filter { it.required }.map { it.name }
-                    if (required.isNotEmpty()) {
-                        put("required", buildJsonArray {
-                            required.forEach { add(JsonPrimitive(it)) }
-                        })
-                    }
-                })
-            })
-        }
-    }
-
     private suspend fun connectWebSocket(apiKey: String, interactionId: String): Boolean {
         val openedDeferred = CompletableDeferred<Boolean>()
         val request = Request.Builder()
-            .url(INTERACTIONS_WS_URL)
+            .url(GeminiLiveProtocol.INTERACTIONS_WS_URL)
             .header("x-goog-api-key", apiKey)
             .build()
 
         val ws = liveHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                val connectPayload = buildJsonObject {
-                    put("event_type", "interaction.connect")
-                    put("id", interactionId)
-                    put("interaction_id", interactionId)
-                }.toString()
+                val connectPayload = GeminiLiveProtocol.connectPayload(interactionId)
                 val sent = webSocket.send(connectPayload)
                 if (!sent) {
                     sendError = IllegalStateException("WS_CONNECT_HANDSHAKE_SEND_FAILED")
@@ -919,13 +799,12 @@ class GeminiLiveDuplexEngine(
                     )
                 }
 
-                val responseJson = buildJsonObject {
-                    put("event_type", "function_result")
-                    put("call_id", callId)
-                    put("name", name)
-                    put("is_error", result.isError)
-                    put("result", result.contentText)
-                }.toString()
+                val responseJson = GeminiLiveProtocol.functionResultPayload(
+                    callId = callId,
+                    name = name,
+                    isError = result.isError,
+                    resultText = result.contentText
+                )
                 sendWsJson(responseJson)
             }
         }
@@ -1090,8 +969,6 @@ class GeminiLiveDuplexEngine(
         orchestratorOverride ?: VoicePortRegistry.current()
 
     companion object {
-        private const val INTERACTIONS_REST_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
-        private const val INTERACTIONS_WS_URL = "wss://generativelanguage.googleapis.com/v1beta/interactions/live"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         const val DEFAULT_VOICE_FOLA = "Fola"

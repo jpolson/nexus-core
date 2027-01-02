@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,8 +25,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
@@ -38,7 +35,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,17 +54,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.jpolson.nexuscore.core.contract.ComputeVenue
-import dev.jpolson.nexuscore.core.contract.ContextBlock
-import dev.jpolson.nexuscore.core.contract.ContextBlockRole
-import dev.jpolson.nexuscore.core.contract.McpToolCall
-import dev.jpolson.nexuscore.core.contract.McpToolResult
 import dev.jpolson.nexuscore.core.contract.RoutingPolicyMode
-import dev.jpolson.nexuscore.ui.components.ChamferPanel
-import dev.jpolson.nexuscore.ui.components.CipherSectionHeader
 import dev.jpolson.nexuscore.ui.components.GuardedAircraftSwitch
 import dev.jpolson.nexuscore.ui.components.HoldToConfirmButton
-import dev.jpolson.nexuscore.ui.components.NxChevronIcon
-import dev.jpolson.nexuscore.ui.components.SyntaxJsonBlock
 import dev.jpolson.nexuscore.ui.haptics.rememberNxHaptics
 import dev.jpolson.nexuscore.ui.shader.NexusOrb
 import dev.jpolson.nexuscore.ui.shader.OrbVisualMode
@@ -86,7 +74,6 @@ import dev.jpolson.nexuscore.ui.theme.NxMotion
 import dev.jpolson.nexuscore.ui.theme.NxShapes
 import dev.jpolson.nexuscore.ui.theme.NxType
 import dev.jpolson.nexuscore.ui.theme.Signal
-import kotlinx.serialization.json.JsonObject
 
 /**
  * 01 // COMMAND DECK (§A8.1)
@@ -107,9 +94,6 @@ fun Deck01Command(
     val localLocked = state.routingPolicyMode == RoutingPolicyMode.LOCAL_LOCK
     val listState = rememberLazyListState()
     var promptDraft by remember { mutableStateOf("") }
-    val expandedTools = remember { mutableStateMapOf<String, Boolean>() }
-    val expandedThoughts = remember { mutableStateMapOf<String, Boolean>() }
-
     // Scroll-linked orb collapse progress (0 = expanded 38%, 1 = collapsed compact band)
     val collapsePx = with(LocalDensity.current) { 180.dp.toPx() }
     val collapseProgress by remember(collapsePx) {
@@ -157,58 +141,10 @@ fun Deck01Command(
         coreSignal = if (localLocked && orbMode != OrbVisualMode.HITL) Nx.Local else activeSignal
     )
 
-    val visibleBlocks = remember(state.contextBlocks) {
-        state.contextBlocks.filter { it.role != ContextBlockRole.SYSTEM }
-    }
-    val hasLiveThought = state.streamingThoughtText.isNotBlank()
-    val hasStreamingModelText = state.streamingModelText.isNotBlank()
-    val showingEmptyStandby = visibleBlocks.isEmpty() && !hasLiveThought && !hasStreamingModelText
-    val displayedBlockCount = remember(visibleBlocks) {
-        visibleBlocks.count { block ->
-            when (block.role) {
-                ContextBlockRole.TOOL_CALL -> block.toolCall != null
-                ContextBlockRole.TOOL_RESULT -> {
-                    val callId = block.toolResult?.callId
-                    callId == null || visibleBlocks.none { it.toolCall?.callId == callId }
-                }
-                ContextBlockRole.SYSTEM -> false
-                else -> true
-            }
-        }
-    }
-
-    LaunchedEffect(
-        displayedBlockCount,
-        hasLiveThought,
-        hasStreamingModelText,
-        state.streamingThoughtText.length,
-        state.streamingModelText.length,
-        showingEmptyStandby,
-        visibleBlocks.lastOrNull()?.blockId
-    ) {
-        val lastIndex = CommandChatUiPolicy.latestItemIndex(
-            visibleBlockCount = displayedBlockCount,
-            hasLiveThought = hasLiveThought,
-            hasStreamingModelText = hasStreamingModelText,
-            showingEmptyStandby = showingEmptyStandby
-        )
-        if (listState.layoutInfo.totalItemsCount > 0) {
-            listState.scrollToItem(lastIndex.coerceAtMost(listState.layoutInfo.totalItemsCount - 1))
-        }
-    }
-
     val isRunActive = state.runPhase == AgentRunPhase.THINKING ||
         state.runPhase == AgentRunPhase.EXECUTING_TOOL ||
         state.runPhase == AgentRunPhase.LISTENING ||
         state.runPhase == AgentRunPhase.SPEAKING
-
-    // Pair tool results by callId for compact 1-line tool cards
-    val toolResultsByCallId = remember(visibleBlocks) {
-        visibleBlocks.mapNotNull { block ->
-            val res = block.toolResult
-            if (res != null) res.callId to res else null
-        }.toMap()
-    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -373,114 +309,14 @@ fun Deck01Command(
 
             NxRowDivider()
 
-            // Message Stream
-            LazyColumn(
-                state = listState,
+            CommandChatTranscript(
+                state = state,
+                listState = listState,
+                activeSignal = activeSignal,
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (showingEmptyStandby) {
-                    item(key = "empty_cmd") {
-                        ChamferPanel(
-                            modifier = Modifier.fillMaxWidth(),
-                            chamferSize = 10.dp,
-                            containerColor = Nx.Panel,
-                            borderColor = Nx.Hairline
-                        ) {
-                            CipherSectionHeader(index = "01", title = "STANDBY", signal = activeSignal)
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Local AI Core NPU channel armed. Enter a tactical instruction, latch voice input, or jump to Deck 03 to verify the MCP mesh.",
-                                style = NxType.L2.copy(color = Nx.TextMid)
-                            )
-                        }
-                    }
-                } else {
-                    items(items = visibleBlocks, key = { it.blockId }) { block ->
-                        when (block.role) {
-                            ContextBlockRole.USER -> UserPromptBubble(block = block)
-                            ContextBlockRole.MODEL -> ModelResponseRow(
-                                block = block,
-                                isStreaming = state.streamingBlockId == block.blockId,
-                                activeSignal = activeSignal
-                            )
-                            ContextBlockRole.THOUGHT -> ThoughtTraceRow(
-                                blockId = block.blockId,
-                                text = block.text,
-                                durationMs = block.latencyMs,
-                                tokens = block.estimatedTokens,
-                                expanded = CommandChatUiPolicy.thoughtExpanded(expandedThoughts[block.blockId]),
-                                onToggle = {
-                                    expandedThoughts[block.blockId] =
-                                        !CommandChatUiPolicy.thoughtExpanded(expandedThoughts[block.blockId])
-                                }
-                            )
-                            ContextBlockRole.TOOL_CALL -> {
-                                val call = block.toolCall
-                                if (call != null) {
-                                    val result = toolResultsByCallId[call.callId]
-                                    CompactToolCallCard(
-                                        call = call,
-                                        result = result,
-                                        expanded = expandedTools[block.blockId] == true,
-                                        onToggle = {
-                                            expandedTools[block.blockId] = !(expandedTools[block.blockId] ?: false)
-                                        }
-                                    )
-                                }
-                            }
-                            ContextBlockRole.TOOL_RESULT -> {
-                                // Rendered inline with its matching TOOL_CALL; show orphan results only
-                                val hasMatchingCall = block.toolResult?.callId?.let { cid ->
-                                    visibleBlocks.any { it.toolCall?.callId == cid }
-                                } ?: false
-                                if (!hasMatchingCall) {
-                                    OrphanToolResultCard(block = block)
-                                }
-                            }
-                            ContextBlockRole.SYSTEM -> Unit
-                        }
-                    }
-                }
-
-                if (hasLiveThought) {
-                    item(key = CommandChatUiPolicy.LIVE_THOUGHT_KEY) {
-                        ThoughtTraceRow(
-                            blockId = CommandChatUiPolicy.LIVE_THOUGHT_KEY,
-                            text = state.streamingThoughtText,
-                            durationMs = state.streamingThoughtDurationMs,
-                            tokens = state.streamingThoughtTokens,
-                            expanded = CommandChatUiPolicy.thoughtExpanded(
-                                expandedThoughts[CommandChatUiPolicy.LIVE_THOUGHT_KEY]
-                            ),
-                            onToggle = {
-                                val key = CommandChatUiPolicy.LIVE_THOUGHT_KEY
-                                expandedThoughts[key] = !CommandChatUiPolicy.thoughtExpanded(expandedThoughts[key])
-                            }
-                        )
-                    }
-                }
-
-                if (hasStreamingModelText) {
-                    item(key = CommandChatUiPolicy.STREAMING_MODEL_KEY) {
-                        ModelResponseRow(
-                            block = ContextBlock(
-                                blockId = state.streamingBlockId ?: CommandChatUiPolicy.STREAMING_MODEL_KEY,
-                                sessionId = "",
-                                role = ContextBlockRole.MODEL,
-                                text = state.streamingModelText,
-                                venue = state.activeVenue,
-                                modelId = state.selectedModelOption.modelId
-                            ),
-                            isStreaming = true,
-                            activeSignal = activeSignal
-                        )
-                    }
-                }
-            }
+                    .fillMaxWidth()
+            )
 
             // 3-Row Rolling Duplex Live Captions (only visible when captions exist or duplex selected)
             if (state.duplexCaptions.isNotEmpty() || state.voiceEngineMode == VoiceEngineMode.GEMINI_LIVE_DUPLEX) {
@@ -558,249 +394,6 @@ private fun AiCoreStatusPill(
     ) {
         NxLedDot(color = ledColor, size = 5.dp, glow = upper == "AVAILABLE")
         Text(text = label, style = NxType.L4.copy(color = Nx.TextMid), maxLines = 1)
-    }
-}
-
-@Composable
-private fun UserPromptBubble(block: ContextBlock) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(0.84f)
-                .clip(NxShapes.ChamferMd)
-                .background(Nx.PanelRaised)
-                .border(Dp.Hairline, Nx.Hairline, NxShapes.ChamferMd)
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-        ) {
-            Column {
-                Text(
-                    text = "OPERATOR",
-                    style = NxType.L4.copy(color = Nx.TextLo)
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = block.text,
-                    style = NxType.L2
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ModelResponseRow(
-    block: ContextBlock,
-    isStreaming: Boolean,
-    activeSignal: Signal
-) {
-    val sig = venueSignal(block.venue)
-    val accent = Nx.accentText(sig)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .drawBehind {
-                // Left 1px semantic route bar
-                drawLine(
-                    color = sig.core.copy(alpha = if (isStreaming) 0.9f else 0.35f),
-                    start = Offset(0f, 0f),
-                    end = Offset(0f, size.height),
-                    strokeWidth = 2f
-                )
-            }
-            .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "${venueShortCode(block.venue)} · ${block.modelId.uppercase()}",
-                style = NxType.L4.copy(color = accent)
-            )
-            Text(
-                text = buildString {
-                    append(if (block.latencyMs > 0) formatDurationMs(block.latencyMs) else "—")
-                    append(" · ")
-                    append(if (block.estimatedTokens > 0) "${block.estimatedTokens} TOK" else "—")
-                },
-                style = NxType.L4.copy(color = Nx.TextLo)
-            )
-        }
-        Spacer(modifier = Modifier.height(3.dp))
-        Row(
-            verticalAlignment = Alignment.Bottom,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                text = block.text,
-                style = NxType.L2,
-                modifier = Modifier.weight(1f, fill = false)
-            )
-            if (isStreaming) {
-                Spacer(modifier = Modifier.width(3.dp))
-                // 2dp glowing write-head bar on active streaming turn (§A5 #3)
-                Box(
-                    modifier = Modifier
-                        .width(2.dp)
-                        .height(18.dp)
-                        .background(activeSignal.core)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ThoughtTraceRow(
-    blockId: String,
-    text: String,
-    durationMs: Long,
-    tokens: Int,
-    expanded: Boolean,
-    onToggle: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .drawBehind {
-                drawLine(
-                    color = Nx.TextOff,
-                    start = Offset(0f, 0f),
-                    end = Offset(0f, size.height),
-                    strokeWidth = 1f
-                )
-            }
-            .clickable(onClick = onToggle)
-            .padding(start = 10.dp, top = 3.dp, bottom = 3.dp)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = "THINKING ${formatDurationMs(durationMs)} · ${if (tokens > 0) "$tokens TOK" else "—"}",
-                style = NxType.L4.copy(color = Nx.TextLo)
-            )
-            NxChevronIcon(tint = Nx.TextLo, expanded = expanded, size = 10.dp)
-        }
-        AnimatedVisibility(
-            visible = expanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut()
-        ) {
-            Text(
-                text = text,
-                style = NxType.L3.copy(color = Nx.TextMid),
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun CompactToolCallCard(
-    call: McpToolCall,
-    result: McpToolResult?,
-    expanded: Boolean,
-    onToggle: () -> Unit
-) {
-    val ledColor = when {
-        result == null -> Nx.Cloud.core
-        result.isError -> Nx.Threat.core
-        else -> Nx.Ok.core
-    }
-    val argSummary = remember(call.arguments) {
-        call.arguments.entries.take(2).joinToString(" ") { (k, v) ->
-            "$k:${v.toString().removeSurrounding("\"").take(14)}"
-        }
-    }
-    val latencyLabel = result?.let { formatDurationMs(it.latencyMs) } ?: "RUN"
-    val venueTag = venueShortCode(call.requestedByVenue)
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(NxShapes.ChamferXs)
-            .background(Nx.Panel)
-            .border(Dp.Hairline, Nx.Hairline, NxShapes.ChamferXs)
-            .clickable(onClick = onToggle)
-            .padding(horizontal = 8.dp, vertical = 6.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            NxLedDot(color = ledColor, size = 6.dp, glow = result != null)
-            Text(
-                text = "▸ ${call.toolName}  $argSummary",
-                style = NxType.L3.copy(color = Nx.TextHi),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = "$latencyLabel · $venueTag",
-                style = NxType.L4.copy(color = Nx.TextLo),
-                maxLines = 1
-            )
-            NxChevronIcon(tint = Nx.TextLo, expanded = expanded, size = 10.dp)
-        }
-
-        AnimatedVisibility(
-            visible = expanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut()
-        ) {
-            Column(modifier = Modifier.padding(top = 6.dp)) {
-                NxRowDivider()
-                Spacer(modifier = Modifier.height(6.dp))
-                Text("ARGS", style = NxType.L4.copy(color = Nx.TextLo))
-                SyntaxJsonBlock(jsonText = call.arguments.toString())
-                if (result != null) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = if (result.dryRunSimulated) "RESULT (DRY-RUN)" else "RESULT",
-                        style = NxType.L4.copy(color = if (result.isError) Nx.Threat.core else Nx.TextLo)
-                    )
-                    Text(
-                        text = result.contentText,
-                        style = NxType.L3.copy(color = if (result.isError) Nx.Threat.core else Nx.Bone),
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun OrphanToolResultCard(block: ContextBlock) {
-    val result = block.toolResult ?: return
-    val color = if (result.isError) Nx.Threat.core else Nx.Ok.core
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(NxShapes.ChamferXs)
-            .background(Nx.Panel)
-            .border(Dp.Hairline, Nx.Hairline, NxShapes.ChamferXs)
-            .padding(horizontal = 8.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        NxLedDot(color = color, size = 5.dp)
-        Text(
-            text = "${result.toolName}: ${result.contentText}",
-            style = NxType.L3.copy(color = Nx.TextMid),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
     }
 }
 

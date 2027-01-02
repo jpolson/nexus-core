@@ -67,10 +67,13 @@ class GeminiCloudEngine(
     }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val activeCalls = CopyOnWriteArraySet<Call>()
+    private val activeEventSources = CopyOnWriteArraySet<okhttp3.sse.EventSource>()
 
     fun cancelAllActiveCalls() {
         activeCalls.forEach { runCatching { it.cancel() } }
         activeCalls.clear()
+        activeEventSources.forEach { runCatching { it.cancel() } }
+        activeEventSources.clear()
     }
 
     /**
@@ -115,75 +118,76 @@ class GeminiCloudEngine(
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        val call = okHttpClient.newCall(request)
-        activeCalls.add(call)
-
         val parser = GeminiInteractionStreamParser(previousInteractionId)
-
-        try {
-            val response = call.execute()
-            response.use { resp ->
-                if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string().orEmpty().take(500)
-                    throw InferenceException(
-                        code = InferenceException.CODE_CLOUD_HTTP_ERROR,
-                        message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} HTTP ${resp.code}: $errBody",
-                        recoverable = resp.code >= 500 || resp.code == 429
-                    )
+        val finished = kotlinx.coroutines.CompletableDeferred<Throwable?>()
+        val eventSource = okhttp3.sse.EventSources.createFactory(okHttpClient).newEventSource(
+            request,
+            object : okhttp3.sse.EventSourceListener() {
+                override fun onEvent(
+                    eventSource: okhttp3.sse.EventSource,
+                    id: String?,
+                    type: String?,
+                    data: String
+                ) {
+                    try {
+                        parser.onSseEvent(type.orEmpty(), data).forEach { trySend(it) }
+                    } catch (streamErr: GeminiInteractionStreamException) {
+                        finished.complete(
+                            InferenceException(
+                                code = InferenceException.CODE_CLOUD_HTTP_ERROR,
+                                message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} Stream error: ${streamErr.message}",
+                                recoverable = true
+                            )
+                        )
+                        eventSource.cancel()
+                    }
                 }
 
-                val body = resp.body ?: throw IOException("Empty response body from Interactions API")
-                val source = body.source()
-                var currentEvent = ""
-                val dataLines = StringBuilder()
+                override fun onClosed(eventSource: okhttp3.sse.EventSource) {
+                    finished.complete(null)
+                }
 
-                fun dispatchEvent() {
-                    val rawData = dataLines.toString().trim()
-                    dataLines.clear()
-                    val eventType = currentEvent
-                    currentEvent = ""
-                    if (rawData.isEmpty() || rawData == "[DONE]") return
-                    try {
-                        parser.onSseEvent(eventType, rawData).forEach { trySend(it) }
-                    } catch (streamErr: GeminiInteractionStreamException) {
-                        throw InferenceException(
+                override fun onFailure(
+                    eventSource: okhttp3.sse.EventSource,
+                    t: Throwable?,
+                    response: okhttp3.Response?
+                ) {
+                    val failure = when {
+                        response != null && !response.isSuccessful -> {
+                            val errBody = response.body?.string().orEmpty().take(500)
+                            InferenceException(
+                                code = InferenceException.CODE_CLOUD_HTTP_ERROR,
+                                message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} HTTP ${response.code}: $errBody",
+                                recoverable = response.code >= 500 || response.code == 429
+                            )
+                        }
+                        t is IOException -> InferenceException(
                             code = InferenceException.CODE_CLOUD_HTTP_ERROR,
-                            message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} Stream error: ${streamErr.message}",
+                            message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} Network failure: ${t.message}",
+                            recoverable = true,
+                            cause = t
+                        )
+                        t != null -> t
+                        else -> InferenceException(
+                            code = InferenceException.CODE_CLOUD_HTTP_ERROR,
+                            message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} SSE stream failed",
                             recoverable = true
                         )
                     }
+                    finished.complete(failure)
                 }
+            }
+        )
+        activeEventSources.add(eventSource)
 
-                while (!source.exhausted()) {
-                    val line = source.readUtf8Line() ?: break
-                    when {
-                        line.isEmpty() -> dispatchEvent()
-                        line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
-                        line.startsWith("data:") -> {
-                            if (dataLines.isNotEmpty()) dataLines.append('\n')
-                            dataLines.append(line.removePrefix("data:").trim())
-                        }
-                    }
-                }
-                if (dataLines.isNotEmpty()) dispatchEvent()
+        try {
+            val failure = finished.await()
+            if (failure != null) {
+                throw failure
             }
-        } catch (e: IOException) {
-            if (call.isCanceled()) {
-                throw InferenceException(
-                    code = InferenceException.CODE_CANCELLED,
-                    message = "Cloud interaction cancelled",
-                    recoverable = true,
-                    cause = e
-                )
-            }
-            throw InferenceException(
-                code = InferenceException.CODE_CLOUD_HTTP_ERROR,
-                message = "${InferenceException.CODE_CLOUD_HTTP_ERROR} Network failure: ${e.message}",
-                recoverable = true,
-                cause = e
-            )
         } finally {
-            activeCalls.remove(call)
+            activeEventSources.remove(eventSource)
+            runCatching { eventSource.cancel() }
         }
 
         parser.finalizePendingToolCalls().forEach { trySend(it) }
@@ -218,8 +222,7 @@ class GeminiCloudEngine(
         )
         close()
         awaitClose {
-            activeCalls.remove(call)
-            runCatching { call.cancel() }
+            activeEventSources.forEach { runCatching { it.cancel() } }
         }
     }.flowOn(Dispatchers.IO)
 

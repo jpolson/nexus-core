@@ -64,6 +64,7 @@ import dev.jpolson.nexuscore.ui.state.ToolPayloadPreviewUi
 import dev.jpolson.nexuscore.ui.state.ToolTestResultUi
 import dev.jpolson.nexuscore.ui.state.VaultSettingsUi
 import dev.jpolson.nexuscore.ui.state.VoiceEngineMode
+import dev.jpolson.nexuscore.voice.VoicePttPolicy
 import dev.jpolson.nexuscore.voice.VoiceSessionState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -450,6 +451,26 @@ class NexusRootViewModel(
         }
 
         viewModelScope.launch {
+            container.localVoiceEngine.partialTranscript.collect { partial ->
+                _uiState.update { it.copy(partialTranscript = partial) }
+            }
+        }
+
+        viewModelScope.launch {
+            VoiceSessionService.lastServiceError.collect { err ->
+                if (!err.isNullOrBlank()) {
+                    _uiState.update {
+                        it.copy(
+                            micActive = false,
+                            runPhase = AgentRunPhase.ERROR,
+                            statusBannerText = err
+                        )
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
             container.geminiLiveEngine.captions.collect { rows ->
                 val mapped = rows.map { r ->
                     DuplexCaptionItem(
@@ -824,23 +845,42 @@ class NexusRootViewModel(
             } else {
                 VoiceSessionService.MODE_LOCAL_COMMAND
             }
-            VoiceSessionService.startFromVisibleUi(
+            val started = VoiceSessionService.startFromVisibleUi(
                 context = container.appContext,
                 mode = mode,
                 enableCamera = _uiState.value.cameraVisionEnabled,
                 enableScreenVision = _uiState.value.screenVisionEnabled
             )
-            _uiState.update { it.copy(micActive = true) }
-        } else if (!_uiState.value.handsFreeMicLatched) {
-            if (_uiState.value.voiceEngineMode == VoiceEngineMode.LOCAL_OFFLINE) {
-                // Finish the utterance so SpeechRecognizer can deliver onResults.
-                // cancel()/destroy() here dropped the transcript and made PTT look dead.
-                container.localVoiceEngine.finishListening()
+            if (!started) {
+                _uiState.update {
+                    it.copy(
+                        micActive = false,
+                        runPhase = AgentRunPhase.ERROR,
+                        statusBannerText = VoiceSessionService.lastServiceError.value
+                            ?: "VOICE_FGS_START_FAILED"
+                    )
+                }
             } else {
-                viewModelScope.launch { container.geminiLiveEngine.stopSession() }
-                VoiceSessionService.stop(container.appContext)
+                _uiState.update { it.copy(micActive = true) }
             }
-            _uiState.update { it.copy(micActive = false) }
+        } else {
+            when (
+                VoicePttPolicy.onRelease(
+                    localOffline = _uiState.value.voiceEngineMode == VoiceEngineMode.LOCAL_OFFLINE,
+                    handsFreeLatched = _uiState.value.handsFreeMicLatched
+                )
+            ) {
+                VoicePttPolicy.ReleaseAction.KEEP_LATCHED -> Unit
+                VoicePttPolicy.ReleaseAction.FINISH_LOCAL_RECOGNITION -> {
+                    container.localVoiceEngine.finishListening()
+                    _uiState.update { it.copy(micActive = false) }
+                }
+                VoicePttPolicy.ReleaseAction.STOP_LIVE_SESSION -> {
+                    viewModelScope.launch { container.geminiLiveEngine.stopSession() }
+                    VoiceSessionService.stop(container.appContext)
+                    _uiState.update { it.copy(micActive = false) }
+                }
+            }
         }
     }
 

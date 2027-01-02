@@ -393,9 +393,9 @@ class AiCoreNanoEngine(
             override fun onNewText(text: String) {
                 if (text.isEmpty()) return
                 textBuf.append(text)
-                if (nativeFnCalling || compactTools.isEmpty()) {
-                    trySend(EngineTurnEvent.TextDelta(text))
-                }
+                // Always stream tokens to the command deck. JSON-mode tool turns
+                // still reconcile into tool calls after the candidate completes.
+                trySend(EngineTurnEvent.TextDelta(text))
             }
 
             override fun onNewThought(thought: String) {
@@ -446,9 +446,7 @@ class AiCoreNanoEngine(
         if (textBuf.isEmpty() && !firstCandidate?.text.isNullOrEmpty()) {
             val txt = firstCandidate!!.text.orEmpty()
             textBuf.append(txt)
-            if (nativeFnCalling || compactTools.isEmpty()) {
-                trySend(EngineTurnEvent.TextDelta(txt))
-            }
+            trySend(EngineTurnEvent.TextDelta(txt))
         }
         if (thoughtBuf.isEmpty()) {
             val thoughtText = response.thoughtProcess.mapNotNull { it.text }.joinToString("")

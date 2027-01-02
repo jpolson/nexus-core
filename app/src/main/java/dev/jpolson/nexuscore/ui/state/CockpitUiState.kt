@@ -289,6 +289,7 @@ data class CockpitUiState(
     val streamingThoughtText: String = "",
     val streamingThoughtDurationMs: Long = 0L,
     val streamingThoughtTokens: Int = 0,
+    val partialTranscript: String = "",
     val duplexCaptions: List<DuplexCaptionItem> = emptyList(),
 
     // Deck 01 & 05 shared context tape
