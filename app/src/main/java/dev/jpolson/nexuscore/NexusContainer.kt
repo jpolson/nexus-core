@@ -884,25 +884,8 @@ class NexusContainer(context: Context) {
             }
         }
 
-        // Listen for LocalVoiceEngine finalized utterances -> route through CognitiveOrchestrator -> speak reply
-        appScope.launch {
-            localVoiceEngine.finalTranscripts.collect { utterance ->
-                if (utterance.isBlank()) return@collect
-                orchestrator.runTurn(
-                    OrchestratorRunConfig(
-                        sessionId = NexusRepository.DEFAULT_SESSION_ID,
-                        userQuery = utterance,
-                        routingPolicy = vault.routingPolicyMode
-                    )
-                ).collect { ev ->
-                    if (ev is dev.jpolson.nexuscore.core.contract.AgentStreamEvent.TextDelta) {
-                        localVoiceEngine.speakStreamingDelta(ev.delta)
-                    } else if (ev is dev.jpolson.nexuscore.core.contract.AgentStreamEvent.Completed) {
-                        localVoiceEngine.flushStreamingSpeech()
-                    }
-                }
-            }
-        }
+        // Final transcripts dispatch once through VoicePortRegistry (LocalVoiceEngine.onResults).
+        // A second collector here previously ran every utterance twice.
 
         // Listen to Android system ServiceEventBus (Assistant captures, Share/PROCESS_TEXT, Event Triggers, Kill Switch)
         appScope.launch {

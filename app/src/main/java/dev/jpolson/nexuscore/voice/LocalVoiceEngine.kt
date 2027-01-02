@@ -376,6 +376,18 @@ class LocalVoiceEngine(
         stopListening()
     }
 
+    /**
+     * Ends the current utterance without destroying the recognizer so
+     * [RecognitionListener.onResults] can still deliver the transcript.
+     * Push-to-talk release must call this instead of [stopListening].
+     */
+    fun finishListening() {
+        if (!singleTurnListening.get() && !_isListening.value) return
+        runOnMain {
+            runCatching { speechRecognizer?.stopListening() }
+        }
+    }
+
     fun stopListening() {
         singleTurnListening.set(false)
         wakeModeRequested.set(false)
@@ -713,11 +725,7 @@ class LocalVoiceEngine(
     }
 
     private fun createPlatformRecognizer(): SpeechRecognizer {
-        return if (SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)) {
-            SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
-        } else {
-            SpeechRecognizer.createSpeechRecognizer(appContext)
-        }
+        return PlatformSpeechRecognizerFactory.create(appContext)
     }
 
     private fun buildBaseRecognizerIntent(languageTag: String): Intent {

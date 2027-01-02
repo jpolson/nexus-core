@@ -439,8 +439,9 @@ class AudioCaptureHub(
 
         activeFocusRequest = req
         val result = audioManager.requestAudioFocus(req)
-        val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        _hasAudioFocus.value = granted
+        val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ||
+            result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
+        _hasAudioFocus.value = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         return granted
     }
 

@@ -160,6 +160,42 @@ fun Deck01Command(
     val visibleBlocks = remember(state.contextBlocks) {
         state.contextBlocks.filter { it.role != ContextBlockRole.SYSTEM }
     }
+    val hasLiveThought = state.streamingThoughtText.isNotBlank()
+    val hasStreamingModelText = state.streamingModelText.isNotBlank()
+    val showingEmptyStandby = visibleBlocks.isEmpty() && !hasLiveThought && !hasStreamingModelText
+    val displayedBlockCount = remember(visibleBlocks) {
+        visibleBlocks.count { block ->
+            when (block.role) {
+                ContextBlockRole.TOOL_CALL -> block.toolCall != null
+                ContextBlockRole.TOOL_RESULT -> {
+                    val callId = block.toolResult?.callId
+                    callId == null || visibleBlocks.none { it.toolCall?.callId == callId }
+                }
+                ContextBlockRole.SYSTEM -> false
+                else -> true
+            }
+        }
+    }
+
+    LaunchedEffect(
+        displayedBlockCount,
+        hasLiveThought,
+        hasStreamingModelText,
+        state.streamingThoughtText.length,
+        state.streamingModelText.length,
+        showingEmptyStandby,
+        visibleBlocks.lastOrNull()?.blockId
+    ) {
+        val lastIndex = CommandChatUiPolicy.latestItemIndex(
+            visibleBlockCount = displayedBlockCount,
+            hasLiveThought = hasLiveThought,
+            hasStreamingModelText = hasStreamingModelText,
+            showingEmptyStandby = showingEmptyStandby
+        )
+        if (listState.layoutInfo.totalItemsCount > 0) {
+            listState.scrollToItem(lastIndex.coerceAtMost(listState.layoutInfo.totalItemsCount - 1))
+        }
+    }
 
     val isRunActive = state.runPhase == AgentRunPhase.THINKING ||
         state.runPhase == AgentRunPhase.EXECUTING_TOOL ||
@@ -346,7 +382,7 @@ fun Deck01Command(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (visibleBlocks.isEmpty() && state.streamingThoughtText.isBlank()) {
+                if (showingEmptyStandby) {
                     item(key = "empty_cmd") {
                         ChamferPanel(
                             modifier = Modifier.fillMaxWidth(),
@@ -376,9 +412,10 @@ fun Deck01Command(
                                 text = block.text,
                                 durationMs = block.latencyMs,
                                 tokens = block.estimatedTokens,
-                                expanded = expandedThoughts[block.blockId] == true,
+                                expanded = CommandChatUiPolicy.thoughtExpanded(expandedThoughts[block.blockId]),
                                 onToggle = {
-                                    expandedThoughts[block.blockId] = !(expandedThoughts[block.blockId] ?: false)
+                                    expandedThoughts[block.blockId] =
+                                        !CommandChatUiPolicy.thoughtExpanded(expandedThoughts[block.blockId])
                                 }
                             )
                             ContextBlockRole.TOOL_CALL -> {
@@ -409,18 +446,37 @@ fun Deck01Command(
                     }
                 }
 
-                if (state.streamingThoughtText.isNotBlank()) {
-                    item(key = "live_thought_stream") {
+                if (hasLiveThought) {
+                    item(key = CommandChatUiPolicy.LIVE_THOUGHT_KEY) {
                         ThoughtTraceRow(
-                            blockId = "live_thought_stream",
+                            blockId = CommandChatUiPolicy.LIVE_THOUGHT_KEY,
                             text = state.streamingThoughtText,
                             durationMs = state.streamingThoughtDurationMs,
                             tokens = state.streamingThoughtTokens,
-                            expanded = expandedThoughts["live_thought_stream"] ?: true,
+                            expanded = CommandChatUiPolicy.thoughtExpanded(
+                                expandedThoughts[CommandChatUiPolicy.LIVE_THOUGHT_KEY]
+                            ),
                             onToggle = {
-                                expandedThoughts["live_thought_stream"] =
-                                    !(expandedThoughts["live_thought_stream"] ?: true)
+                                val key = CommandChatUiPolicy.LIVE_THOUGHT_KEY
+                                expandedThoughts[key] = !CommandChatUiPolicy.thoughtExpanded(expandedThoughts[key])
                             }
+                        )
+                    }
+                }
+
+                if (hasStreamingModelText) {
+                    item(key = CommandChatUiPolicy.STREAMING_MODEL_KEY) {
+                        ModelResponseRow(
+                            block = ContextBlock(
+                                blockId = state.streamingBlockId ?: CommandChatUiPolicy.STREAMING_MODEL_KEY,
+                                sessionId = "",
+                                role = ContextBlockRole.MODEL,
+                                text = state.streamingModelText,
+                                venue = state.activeVenue,
+                                modelId = state.selectedModelOption.modelId
+                            ),
+                            isStreaming = true,
+                            activeSignal = activeSignal
                         )
                     }
                 }

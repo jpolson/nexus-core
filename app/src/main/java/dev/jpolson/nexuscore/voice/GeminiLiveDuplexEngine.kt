@@ -562,13 +562,12 @@ class GeminiLiveDuplexEngine(
                         put("language", languageCode)
                     })
                 })
-            })
-
-            put("audio_config", buildJsonObject {
-                put("input_stream", "audio/pcm;rate=16000")
-                if (mode == LiveModelMode.LIVE_1) {
-                    put("vad_mode", "auto")
-                }
+                put("audio_config", buildJsonObject {
+                    put("input_stream", "audio/pcm;rate=16000")
+                    if (mode == LiveModelMode.LIVE_1) {
+                        put("vad_mode", "auto")
+                    }
+                })
             })
 
             val toolsArray = buildToolsJsonArray(tools, enableGoogleSearch)
@@ -657,6 +656,7 @@ class GeminiLiveDuplexEngine(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val connectPayload = buildJsonObject {
                     put("event_type", "interaction.connect")
+                    put("id", interactionId)
                     put("interaction_id", interactionId)
                 }.toString()
                 val sent = webSocket.send(connectPayload)

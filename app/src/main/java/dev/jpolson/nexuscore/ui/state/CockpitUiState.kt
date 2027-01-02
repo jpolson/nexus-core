@@ -285,6 +285,7 @@ data class CockpitUiState(
     val liveTps: Float? = null, // null -> "—"
     val escalationShockwaveSeq: Int = 0,
     val streamingBlockId: String? = null,
+    val streamingModelText: String = "",
     val streamingThoughtText: String = "",
     val streamingThoughtDurationMs: Long = 0L,
     val streamingThoughtTokens: Int = 0,
